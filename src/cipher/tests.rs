@@ -19,7 +19,7 @@ use libsignal_protocol::{
 use prost::Message as _;
 use uuid::Uuid;
 
-use super::{add_padding, ServiceCipher};
+use super::{add_padding, SealedSenderDecryptionError, ServiceCipher};
 use crate::{
     content::{ContentBody, DecryptedEnvelope},
     envelope::Envelope,
@@ -1090,5 +1090,62 @@ async fn a_timestamp_past_chronos_range_keeps_the_message() {
             .unwrap()
             .expect("opened");
         assert_eq!(opened.metadata.server_timestamp, timestamp);
+    }
+}
+
+/// A sealed sender's failure keeps the protocol error that failed it as its
+/// source, out of its own text, so each level of the chain is said once: the
+/// store's error under libsignal's callback error included.
+#[test]
+fn a_sealed_sender_failure_has_its_protocol_error_as_source() {
+    use std::error::Error;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("the store failed")]
+    struct StoreFailure;
+
+    let alice = ProtocolAddress::new(
+        Uuid::from_u128(0xa1).to_string(),
+        DeviceId::new(1).unwrap(),
+    );
+    for sender in [Some(alice), None] {
+        let usmc = format!("usmc: {}", sender.is_some());
+        let error = SealedSenderDecryptionError {
+            inner: SignalProtocolError::ApplicationCallbackError(
+                "get_identity",
+                Box::new(StoreFailure),
+            ),
+            sender,
+        };
+        assert_eq!(error.to_string(), usmc);
+        let inner = error.source().expect("the protocol error");
+        assert!(
+            matches!(
+                inner.downcast_ref(),
+                Some(SignalProtocolError::ApplicationCallbackError(
+                    "get_identity",
+                    _
+                ))
+            ),
+            "{inner:?}"
+        );
+
+        let service = ServiceError::from(error);
+        let levels: Vec<String> = std::iter::successors(
+            Some(&service as &(dyn Error + 'static)),
+            |&level| level.source(),
+        )
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            levels,
+            [
+                format!("Sealed sender decryption error: {usmc}"),
+                usmc,
+                "error in method call 'get_identity': the store failed"
+                    .to_owned(),
+                "the store failed".to_owned(),
+            ]
+        );
     }
 }

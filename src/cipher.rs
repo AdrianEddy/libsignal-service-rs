@@ -775,9 +775,13 @@ pub async fn get_preferred_protocol_address<S: SessionStore>(
 /// The USMC sender field is only populated when the USMC could be validated against the trust roots;
 /// hence the sender information can be trusted, give or take an active attacker on the Signal
 /// side.
+///
+/// `inner` is the error's [`source`](std::error::Error::source), left out of
+/// its text, so a chain printer reaches what failed below it once.
 #[derive(thiserror::Error)]
-#[error("error: {inner}, usmc: {}", sender.is_some())]
+#[error("usmc: {}", sender.is_some())]
 pub struct SealedSenderDecryptionError {
+    #[source]
     pub inner: SignalProtocolError,
     pub sender: Option<ProtocolAddress>,
 }
