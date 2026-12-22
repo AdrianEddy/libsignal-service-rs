@@ -59,6 +59,11 @@ pub struct OutgoingPushMessages {
     pub timestamp: u64,
     pub messages: Vec<OutgoingPushMessage>,
     pub online: bool,
+    /// Whether the server pushes at once, at high priority, to those of the
+    /// destination's devices that aren't connected; for a message that isn't
+    /// urgent it only schedules a background notification. It takes a body
+    /// without this field as urgent.
+    pub urgent: bool,
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -612,6 +617,11 @@ where
     }
 
     /// Send a message `content` to a single `recipient`.
+    ///
+    /// `urgent` is the message's own (see [`OutgoingPushMessages::urgent`]).
+    /// Its sync transcript, which is all a Note to Self sends, never is, as
+    /// Signal-Desktop sends it.
+    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         skip(self, unidentified_access, message),
         fields(unidentified_access = unidentified_access.is_some(), recipient = recipient.service_id_string()),
@@ -624,6 +634,7 @@ where
         timestamp: u64,
         include_pni_signature: bool,
         online: bool,
+        urgent: bool,
     ) -> SendMessageResult {
         let content_body = message.into();
         let message_to_self = recipient == &self.local_aci;
@@ -650,6 +661,7 @@ where
                         timestamp,
                         include_pni_signature,
                         online,
+                        false,
                     )
                     .await;
             } else {
@@ -674,6 +686,7 @@ where
                 timestamp,
                 include_pni_signature,
                 online,
+                urgent,
             )
             .await;
 
@@ -706,6 +719,7 @@ where
                     timestamp,
                     false,
                     false,
+                    sync_message && urgent,
                 )
                 .await?;
             }
@@ -720,6 +734,9 @@ where
     /// - The recipient's address
     /// - The recipient's unidentified access
     /// - Whether the recipient requires a PNI signature
+    ///
+    /// `urgent` is the message's own, not its transcript's, as for
+    /// [`send_message`](Self::send_message).
     #[tracing::instrument(
         skip(self, recipients, message),
         fields(recipients = recipients.as_ref().len()),
@@ -730,6 +747,7 @@ where
         message: impl Into<ContentBody>,
         timestamp: u64,
         online: bool,
+        urgent: bool,
     ) -> Vec<SendMessageResult> {
         let content_body: ContentBody = message.into();
         let mut results = vec![];
@@ -747,6 +765,7 @@ where
                     timestamp,
                     *include_pni_signature,
                     online,
+                    urgent,
                 )
                 .await;
 
@@ -779,6 +798,7 @@ where
                         &sync_message,
                         timestamp,
                         false, // XXX: maybe the sync device does want a PNI signature?
+                        false,
                         false,
                     )
                     .await
@@ -843,6 +863,7 @@ where
             epoch_millis(&*self.cipher.clock),
             false,
             false,
+            false,
         )
         .await?;
 
@@ -850,6 +871,7 @@ where
     }
 
     /// Send a message (`content`) to an address (`recipient`).
+    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         level = "trace",
         skip(self, unidentified_access, content_body, recipient),
@@ -863,6 +885,7 @@ where
         timestamp: u64,
         include_pni_signature: bool,
         online: bool,
+        urgent: bool,
     ) -> SendMessageResult {
         trace!("trying to send a message");
 
@@ -909,6 +932,7 @@ where
                 timestamp,
                 messages,
                 online,
+                urgent,
             };
 
             let send = if let Some(unidentified) = &unidentified_access {
@@ -1058,7 +1082,7 @@ where
             ..SyncMessage::with_padding(&mut rng())
         };
 
-        self.send_sync_message(msg).await?;
+        self.send_sync_message(msg, false).await?;
 
         Ok(())
     }
@@ -1110,16 +1134,20 @@ where
         };
 
         let ts = epoch_millis(&*self.cipher.clock);
-        self.send_message(recipient, None, msg, ts, false, false)
+        self.send_message(recipient, None, msg, ts, false, false, false)
             .await?;
 
         Ok(())
     }
 
     /// Send a `SyncMessage` to own devices, if any.
+    ///
+    /// Signal-Desktop sends a read sync, a request for contacts or keys and an
+    /// attachment backfill request as `urgent`, and no other kind.
     pub async fn send_sync_message(
         &mut self,
         sync: impl Into<SyncMessage>,
+        urgent: bool,
     ) -> Result<(), MessageSenderError> {
         if self.is_multi_device().await {
             let content = sync.into().into();
@@ -1134,6 +1162,7 @@ where
                 timestamp,
                 false,
                 false,
+                urgent,
             )
             .await?;
         }
@@ -1151,8 +1180,14 @@ where
             return Err(MessageSenderError::SendSyncMessageError(request_type));
         }
 
+        // A new link waits for the contacts and the keys.
+        let urgent = matches!(
+            request_type,
+            sync_message::request::Type::Contacts
+                | sync_message::request::Type::Keys
+        );
         let msg = sync_request(request_type, &mut rng());
-        self.send_sync_message(msg).await?;
+        self.send_sync_message(msg, urgent).await?;
 
         Ok(())
     }

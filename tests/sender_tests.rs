@@ -1,11 +1,13 @@
 //! SF10's send primitives: the sync transcript and the PNI signature as free
 //! functions, `ServiceCipher::encrypt` on a store that is not `Sync`, on the
 //! sessions the official clients send on, and the prekey fetch of a
-//! sealed-sender send.
+//! sealed-sender send. And SF31's: which of a sender's messages are urgent.
 
 mod common;
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     rc::Rc,
     time::{Duration, SystemTime},
 };
@@ -23,9 +25,9 @@ use libsignal_service::{
     envelope::Envelope,
     prelude::ProtobufMessage,
     proto::{
-        self, envelope::Type, web_socket_message, DataMessage, EditMessage,
-        SyncMessage, WebSocketMessage, WebSocketRequestMessage,
-        WebSocketResponseMessage,
+        self, envelope::Type, sync_message::request, web_socket_message,
+        DataMessage, EditMessage, SyncMessage, WebSocketMessage,
+        WebSocketRequestMessage, WebSocketResponseMessage,
     },
     protocol::{
         process_prekey_bundle, Aci, DeviceId, IdentityKeyPair,
@@ -174,7 +176,7 @@ fn sent_transcript_free_fn_equals_method_output() {
             async move {
                 sender
                     .send_message(
-                        &peer_id, None, message, timestamp, false, false,
+                        &peer_id, None, message, timestamp, false, false, true,
                     )
                     .await
             }
@@ -844,7 +846,7 @@ fn a_challenged_send_names_the_wait() {
             ..Default::default()
         };
         let (sent, request) = pool.run_until(future::join(
-            sender.send_message(&peer, None, message, 1, false, false),
+            sender.send_message(&peer, None, message, 1, false, false, true),
             async {
                 let request = sent_request(server.next_sent().await);
                 server.frame(WebSocketMessage {
@@ -884,4 +886,159 @@ fn a_challenged_send_names_the_wait() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// Each message a sender PUTs says whether it is urgent (the server takes one
+/// that doesn't say as urgent): a message and a sync message as their callers
+/// ask, a transcript and a Note to Self never, a sync request only for the
+/// contacts or the keys, and a retry receipt never.
+#[test]
+fn each_put_says_whether_it_is_urgent() {
+    let mut pool = LocalPool::new();
+    let rng = &mut rand::rng();
+    let clock = Rc::new(ManualClock::default());
+    let (service, transport) = push_service();
+    let mut server = transport.accept_socket(&[]);
+    let (identified, task) = pool
+        .run_until(service.ws::<Identified>(
+            "/v1/websocket/",
+            "/v1/keepalive",
+            &[],
+            Some(credentials()),
+            &mut rand::rng(),
+            clock.clone(),
+        ))
+        .unwrap();
+    pool.spawner().spawn_local(task.map(drop)).unwrap();
+    let (unidentified, _unidentified_server) = unidentified_socket(&mut pool);
+
+    // We are device 2 of our account, whose devices share its identity.
+    let our_aci = Aci::from(ACI);
+    let own = ServiceId::from(our_aci);
+    let peer = ServiceId::from(Aci::from(Uuid::from_u128(0x5eed)));
+    let account = IdentityKeyPair::generate(rng);
+    let mut bundles = HashMap::new();
+    for (id, identity) in
+        [(own, account), (peer, IdentityKeyPair::generate(rng))]
+    {
+        let store = LocalStore::new(identity, 11);
+        let bundle = pool.run_until(store.bundle(device(1)));
+        bundles.insert(
+            format!("/v2/keys/{}/*", id.service_id_string()),
+            keys_response(&bundle),
+        );
+    }
+
+    // The server hands out each account's bundle and takes every message:
+    // whom each went to, and whether it was urgent.
+    let puts = Rc::new(RefCell::new(Vec::new()));
+    let taken = puts.clone();
+    pool.spawner()
+        .spawn_local(async move {
+            loop {
+                let request = sent_request(server.next_sent().await);
+                let answer = if request.verb() == "PUT" {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body()).unwrap();
+                    let to = body["destination"].as_str().unwrap();
+                    taken.borrow_mut().push((
+                        ServiceId::parse_from_service_id_string(to).unwrap(),
+                        body["urgent"].as_bool().expect("a bool"),
+                    ));
+                    &br#"{"needsSync":false}"#[..]
+                } else {
+                    &bundles[request.path()][..]
+                };
+                server.respond(request.id(), 200, answer);
+            }
+        })
+        .unwrap();
+    let puts = || std::mem::take(&mut *puts.borrow_mut());
+
+    let ours = SyncStore::new(account, 22);
+    let cipher = ServiceCipher::new(
+        ours.clone(),
+        vec![],
+        our_aci.into(),
+        device(2),
+        clock,
+    );
+    let mut sender = MessageSender::new(
+        identified,
+        unidentified,
+        service,
+        cipher,
+        ours,
+        our_aci,
+        Pni::from(Uuid::from_u128(0x9e)),
+        account,
+        None,
+        device(2),
+    );
+    let message = || DataMessage {
+        body: Some("hello".into()),
+        ..Default::default()
+    };
+
+    for urgent in [true, false] {
+        pool.run_until(sender.send_message(
+            &peer,
+            None,
+            message(),
+            1,
+            false,
+            false,
+            urgent,
+        ))
+        .unwrap();
+        assert_eq!(puts(), [(peer, urgent), (own, false)], "a transcript");
+
+        let sent = pool.run_until(sender.send_message_to_group(
+            [(peer, None, false)],
+            message(),
+            2,
+            false,
+            urgent,
+        ));
+        assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+        assert_eq!(puts(), [(peer, urgent), (own, false)], "a group's");
+
+        pool.run_until(sender.send_message(
+            &own,
+            None,
+            message(),
+            3,
+            false,
+            false,
+            urgent,
+        ))
+        .unwrap();
+        assert_eq!(puts(), [(own, false)], "a Note to Self");
+
+        pool.run_until(
+            sender.send_sync_message(SyncMessage::default(), urgent),
+        )
+        .unwrap();
+        assert_eq!(puts(), [(own, urgent)], "a sync message");
+    }
+
+    for (request_type, urgent) in [
+        (request::Type::Contacts, true),
+        (request::Type::Keys, true),
+        (request::Type::Blocked, false),
+        (request::Type::Configuration, false),
+    ] {
+        pool.run_until(sender.send_sync_message_request(&own, request_type))
+            .unwrap();
+        assert_eq!(puts(), [(own, urgent)], "{request_type:?}");
+    }
+
+    pool.run_until(sender.send_sender_key_decryption_error_message(
+        &peer,
+        None,
+        1,
+        device(1),
+    ))
+    .unwrap();
+    assert_eq!(puts(), [(peer, false)], "a retry receipt");
 }
