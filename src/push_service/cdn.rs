@@ -1,17 +1,17 @@
 use std::{
     collections::HashMap,
-    io::{self, Read, SeekFrom},
+    io::{self, Read},
 };
 
 use bytes::Bytes;
 use futures::{stream::LocalBoxStream, TryStreamExt};
 use http::{
-    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE},
+    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
     HeaderMap, Method, StatusCode,
 };
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::Deserialize;
-use tracing::{debug, trace};
+use tracing::debug;
 use url::Url;
 
 use super::response::error_mapper;
@@ -20,12 +20,10 @@ use crate::{
     prelude::AttachmentIdentifier,
     proto::AttachmentPointer,
     push_service::HttpAuthOverride,
-    transport::{EndpointKind, RedactedUrl, TransportError},
+    transport::{RedactedUrl, TransportError},
 };
 
-use super::{
-    multipart, response::SignalServiceResponse, PushService, ServiceError,
-};
+use super::{multipart, PushService, ServiceError};
 
 /// The S3 POST policy for a CDN0 upload. `Debug` leaves out the signature,
 /// which authorizes the upload.
@@ -42,9 +40,10 @@ pub struct AttachmentV2UploadAttributes {
     signature: String,
 }
 
-/// Where and how to upload an attachment. `Debug` leaves out the upload's
-/// credential: the headers' values (a CDN3 form's `Authorization`) and the
-/// location's query (a CDN2 form's signature).
+/// Where and how to upload an attachment
+/// ([`UploadSession`](crate::attachment_stream::UploadSession)). `Debug`
+/// leaves out the upload's credential: the headers' values (a CDN3 form's
+/// `Authorization`) and the location's query (a CDN2 form's signature).
 #[derive(derive_more::Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentUploadForm {
@@ -54,20 +53,6 @@ pub struct AttachmentUploadForm {
     pub headers: HashMap<String, String>,
     #[debug("{}", RedactedUrl(signed_upload_location))]
     pub signed_upload_location: Url,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentDigest {
-    pub digest: Vec<u8>,
-    pub incremental_digest: Option<Vec<u8>>,
-    pub incremental_mac_chunk_size: u64,
-}
-
-#[derive(Debug)]
-pub struct ResumeInfo {
-    pub content_range: Option<String>,
-    pub content_start: u64,
 }
 
 pub struct AttachmentDownload<R> {
@@ -83,6 +68,10 @@ pub struct RangedDownload {
     /// continue from, or 0 when the CDN sent the whole object instead, as a
     /// server may (RFC 9110 §14.2).
     pub start: u64,
+    /// Whether the body is the whole object (a 200), which its clean end
+    /// completes; a partial one (a 206, the 416) says so, even one that
+    /// starts at 0.
+    pub whole: bool,
     /// The object's whole length, when it is known: a whole response's
     /// `Content-Length`, a partial one's complete length, `start` for a 416.
     /// A whole response is complete at the body's clean end. A partial one
@@ -109,11 +98,22 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
-/// A `Content-Length` that is a number; one that isn't is logged and
-/// ignored.
+/// A byte count or offset as an HTTP header writes it, `1*DIGIT` (RFC 9110's
+/// `Content-Length` and `Content-Range`, a GCS status's `Range`, TUS's
+/// `Upload-Offset`): no sign, which `u64`'s `FromStr` would take, and no
+/// space.
+pub(crate) fn decimal(digits: &str) -> Option<u64> {
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// A `Content-Length` that is a number ([`decimal`]); one that isn't is
+/// logged and ignored.
 fn content_length(headers: &HeaderMap) -> Option<u64> {
     let value = headers.get(CONTENT_LENGTH)?;
-    let length = value.to_str().ok().and_then(|value| value.parse().ok());
+    let length = value.to_str().ok().and_then(decimal);
     if length.is_none() {
         tracing::warn!("invalid Content-Length header");
     }
@@ -136,15 +136,9 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
         return None;
     }
     let (range, complete) = range.split_once('/')?;
-    let number = |digits: &str| -> Option<u64> {
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        digits.parse().ok()
-    };
     let complete = match complete {
         "*" => None,
-        complete => Some(number(complete)?),
+        complete => Some(decimal(complete)?),
     };
     if range == "*" {
         return Some(ContentRange::Unsatisfied {
@@ -152,7 +146,7 @@ fn parse_content_range(value: &str) -> Option<ContentRange> {
         });
     }
     let (first, last) = range.split_once('-')?;
-    let (first, last) = (number(first)?, number(last)?);
+    let (first, last) = (decimal(first)?, decimal(last)?);
     if first > last || complete.is_some_and(|complete| last >= complete) {
         return None;
     }
@@ -230,7 +224,8 @@ impl PushService {
     /// A partial answer (206) must continue at `from`, or the download is
     /// [`ServiceError::InvalidContentRange`], and may stop before the object
     /// does ([`RangedDownload::total_len`]); a whole one (200) starts at 0
-    /// ([`RangedDownload::start`]).
+    /// ([`RangedDownload::start`]) and says it is whole
+    /// ([`RangedDownload::whole`]), which a partial answer from 0 isn't.
     ///
     /// A 416 means `from` isn't before the object's end, and the kept bytes
     /// are a prefix of the object, so `from` is its length: the download is
@@ -269,6 +264,7 @@ impl PushService {
         match response.status {
             StatusCode::OK => Ok(RangedDownload {
                 start: 0,
+                whole: true,
                 total_len: content_length(&response.headers),
                 body: response.body,
             }),
@@ -278,6 +274,7 @@ impl PushService {
                 {
                     Ok(RangedDownload {
                         start: from,
+                        whole: false,
                         total_len: complete,
                         body: response.body,
                     })
@@ -301,209 +298,12 @@ impl PushService {
             {
                 Ok(RangedDownload {
                     start: from,
+                    whole: false,
                     total_len: Some(from),
                     body: Box::pin(futures::stream::empty()),
                 })
             },
             _ => Err(response.status_error().await),
-        }
-    }
-
-    pub(crate) async fn get_attachment_v4_upload_attributes(
-        &mut self,
-    ) -> Result<AttachmentUploadForm, ServiceError> {
-        self.request(
-            Method::GET,
-            Endpoint::service("/v4/attachments/form/upload"),
-            HttpAuthOverride::NoOverride,
-        )?
-        .send()
-        .await?
-        .service_error_for_status_with(get_attachment_upload_form_errors)
-        .await?
-        .json()
-        .await
-    }
-
-    #[tracing::instrument(
-        skip_all,
-        fields(cdn = attachment_upload_form.cdn),
-        level = tracing::Level::TRACE
-    )]
-    pub(crate) async fn get_attachment_resumable_upload_url(
-        &mut self,
-        attachment_upload_form: &AttachmentUploadForm,
-    ) -> Result<Url, ServiceError> {
-        let mut request = self.request(
-            Method::POST,
-            Endpoint::absolute(
-                attachment_upload_form.signed_upload_location.clone(),
-                EndpointKind::Cdn(attachment_upload_form.cdn),
-            ),
-            HttpAuthOverride::Unidentified,
-        )?;
-
-        for (key, value) in &attachment_upload_form.headers {
-            request = request.header(key, value);
-        }
-
-        if attachment_upload_form.cdn == 2 {
-            request = request.header(CONTENT_TYPE, "application/octet-stream");
-        } else if attachment_upload_form.cdn == 3 {
-            request = request
-                .header("Upload-Defer-Length", "1")
-                .header("Tus-Resumable", "1.0.0");
-        } else {
-            return Err(ServiceError::UnknownCdnVersion(
-                attachment_upload_form.cdn,
-            ));
-        };
-
-        Ok(request
-            .send()
-            .await?
-            .error_for_status()
-            .await?
-            .headers
-            .get(LOCATION)
-            .ok_or(ServiceError::InvalidFrame {
-                reason: "missing location header in HTTP response",
-            })?
-            .to_str()
-            .map_err(|_| ServiceError::InvalidFrame {
-                reason: "invalid location header bytes in HTTP response",
-            })?
-            .parse()?)
-    }
-
-    #[tracing::instrument(skip(self, resumable_url))]
-    async fn get_attachment_resume_info_cdn2(
-        &mut self,
-        resumable_url: &Url,
-        content_length: u64,
-    ) -> Result<ResumeInfo, ServiceError> {
-        let response = self
-            .request(
-                Method::PUT,
-                Endpoint::cdn_url(2, resumable_url),
-                HttpAuthOverride::Unidentified,
-            )?
-            .header(CONTENT_RANGE, format!("bytes */{content_length}"))
-            .send()
-            .await?
-            .error_for_status()
-            .await?;
-
-        let status = response.status;
-
-        if status.is_success() {
-            Ok(ResumeInfo {
-                content_range: None,
-                content_start: content_length,
-            })
-        } else if status == StatusCode::PERMANENT_REDIRECT {
-            let offset =
-                match response.headers.get(RANGE) {
-                    Some(range) => range
-                        .to_str()
-                        .map_err(|_| ServiceError::InvalidFrame {
-                            reason: "invalid format for Range HTTP header",
-                        })?
-                        .split('-')
-                        .nth(1)
-                        .ok_or(ServiceError::InvalidFrame {
-                            reason:
-                                "invalid value format for Range HTTP header",
-                        })?
-                        .parse::<u64>()
-                        .map_err(|_| ServiceError::InvalidFrame {
-                            reason:
-                                "invalid number format for Range HTTP header",
-                        })?
-                        + 1,
-                    None => 0,
-                };
-
-            Ok(ResumeInfo {
-                content_range: Some(format!(
-                    "bytes {}-{}/{}",
-                    offset,
-                    content_length - 1,
-                    content_length
-                )),
-                content_start: offset,
-            })
-        } else {
-            Err(ServiceError::InvalidFrame {
-                reason: "failed to get resumable upload data from CDN2",
-            })
-        }
-    }
-
-    #[tracing::instrument(skip_all)]
-    async fn get_attachment_resume_info_cdn3(
-        &mut self,
-        resumable_url: &Url,
-        headers: &HashMap<String, String>,
-    ) -> Result<ResumeInfo, ServiceError> {
-        let mut request = self
-            .request(
-                Method::HEAD,
-                Endpoint::cdn_url(3, resumable_url),
-                HttpAuthOverride::Unidentified,
-            )?
-            .header("Tus-Resumable", "1.0.0");
-
-        for (key, value) in headers {
-            request = request.header(key, value);
-        }
-
-        let response = request.send().await?.error_for_status().await?;
-
-        let upload_offset = response
-            .headers
-            .get("upload-offset")
-            .ok_or(ServiceError::InvalidFrame {
-                reason: "no Upload-Offset header in response",
-            })?
-            .to_str()
-            .map_err(|_| ServiceError::InvalidFrame {
-                reason: "invalid upload-offset header bytes in HTTP response",
-            })?
-            .parse()
-            .map_err(|_| ServiceError::InvalidFrame {
-                reason: "invalid integer value for Upload-Offset header",
-            })?;
-
-        Ok(ResumeInfo {
-            content_range: None,
-            content_start: upload_offset,
-        })
-    }
-
-    /// Upload attachment
-    ///
-    /// Returns attachment ID and the attachment digest
-    #[tracing::instrument(skip(self, resumable_url, headers, content))]
-    pub(crate) async fn upload_attachment_v4(
-        &mut self,
-        cdn_id: u32,
-        resumable_url: &Url,
-        content_length: u64,
-        headers: HashMap<String, String>,
-        content: impl std::io::Read + std::io::Seek,
-    ) -> Result<AttachmentDigest, ServiceError> {
-        if cdn_id == 2 {
-            self.upload_to_cdn2(resumable_url, content_length, content)
-                .await
-        } else {
-            self.upload_to_cdn3(
-                resumable_url,
-                &headers,
-                content_length,
-                content,
-            )
-            .await
         }
     }
 
@@ -549,108 +349,5 @@ impl PushService {
         debug!(status = %response.status, "CDN0 upload finished");
 
         Ok(())
-    }
-
-    #[tracing::instrument(skip(self, resumable_url, content))]
-    async fn upload_to_cdn2(
-        &mut self,
-        resumable_url: &Url,
-        content_length: u64,
-        mut content: impl std::io::Read + std::io::Seek,
-    ) -> Result<AttachmentDigest, ServiceError> {
-        let resume_info = self
-            .get_attachment_resume_info_cdn2(resumable_url, content_length)
-            .await?;
-
-        let mut digester =
-            crate::digeststream::DigestingReader::new(&mut content);
-
-        let mut buf = Vec::new();
-        digester.read_to_end(&mut buf)?;
-
-        trace!("digested content");
-
-        let mut request = self.request(
-            Method::PUT,
-            Endpoint::cdn_url(2, resumable_url),
-            HttpAuthOverride::Unidentified,
-        )?;
-
-        if let Some(content_range) = resume_info.content_range {
-            request = request.header(CONTENT_RANGE, content_range);
-        }
-
-        request.body(buf).send().await?.error_for_status().await?;
-
-        Ok(AttachmentDigest {
-            digest: digester.finalize(),
-            incremental_digest: None,
-            incremental_mac_chunk_size: 0,
-        })
-    }
-
-    #[tracing::instrument(skip(self, resumable_url, headers, content))]
-    async fn upload_to_cdn3(
-        &mut self,
-        resumable_url: &Url,
-        headers: &HashMap<String, String>,
-        content_length: u64,
-        mut content: impl std::io::Read + std::io::Seek,
-    ) -> Result<AttachmentDigest, ServiceError> {
-        let resume_info = self
-            .get_attachment_resume_info_cdn3(resumable_url, headers)
-            .await?;
-
-        trace!(?resume_info, "got resume info");
-
-        if resume_info.content_start == content_length {
-            let mut digester =
-                crate::digeststream::DigestingReader::new(&mut content);
-            let mut buf = Vec::new();
-            digester.read_to_end(&mut buf)?;
-            return Ok(AttachmentDigest {
-                digest: digester.finalize(),
-                incremental_digest: None,
-                incremental_mac_chunk_size: 0,
-            });
-        }
-
-        let mut digester =
-            crate::digeststream::DigestingReader::new(&mut content);
-        digester.seek(SeekFrom::Start(resume_info.content_start))?;
-
-        let mut buf = Vec::new();
-        digester.read_to_end(&mut buf)?;
-
-        trace!("digested content");
-
-        let mut request = self.request(
-            Method::PATCH,
-            Endpoint::cdn(3, resumable_url.path()),
-            HttpAuthOverride::Unidentified,
-        )?;
-
-        for (key, value) in headers {
-            request = request.header(key, value);
-        }
-
-        request
-            .header("Tus-Resumable", "1.0.0")
-            .header("Upload-Offset", resume_info.content_start)
-            .header("Upload-Length", buf.len())
-            .header(CONTENT_TYPE, "application/offset+octet-stream")
-            .body(buf)
-            .send()
-            .await?
-            .error_for_status()
-            .await?;
-
-        trace!("attachment uploaded");
-
-        Ok(AttachmentDigest {
-            digest: digester.finalize(),
-            incremental_digest: None,
-            incremental_mac_chunk_size: 0,
-        })
     }
 }

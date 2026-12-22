@@ -7,12 +7,41 @@ use sha2::Sha256;
 type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 
+/// The IV an attachment's ciphertext starts with.
+pub(crate) const IV_LEN: usize = 16;
+/// AES's block.
+pub(crate) const BLOCK_LEN: usize = 16;
+/// The HMAC-SHA256 an attachment's ciphertext ends with.
+pub(crate) const MAC_LEN: usize = 32;
+
 #[derive(thiserror::Error, Debug, PartialEq, Eq)]
 pub enum AttachmentCipherError {
     #[error("MAC verification error")]
     MacError,
     #[error("Padding verification error")]
     PaddingError,
+}
+
+/// The size Signal pads an attachment of `plaintext_len` bytes to with zeros
+/// before encrypting it, so its length tells less about its content:
+/// `max(541, ⌊1.05^⌈log₁.₀₅ n⌉⌋)`, in the double arithmetic of
+/// Signal-Desktop's `logPadSize` and Signal-Android's
+/// `PaddingInputStream.getPaddedSize`, and never below `plaintext_len`.
+pub fn padded_len(plaintext_len: u64) -> u64 {
+    let size = plaintext_len as f64;
+    let bucket = 1.05f64.powf((size.ln() / 1.05f64.ln()).ceil()).floor();
+    (bucket as u64).max(541).max(plaintext_len)
+}
+
+/// The length of an attachment of `plaintext_len` bytes once padded
+/// ([`padded_len`]) and encrypted: the IV, the AES-CBC blocks with PKCS#7's
+/// padding, and the MAC; an upload form is asked for this length. It
+/// saturates, far past any length a CDN takes.
+pub fn ciphertext_len(plaintext_len: u64) -> u64 {
+    let blocks = padded_len(plaintext_len) / BLOCK_LEN as u64 + 1;
+    blocks
+        .saturating_mul(BLOCK_LEN as u64)
+        .saturating_add((IV_LEN + MAC_LEN) as u64)
 }
 
 /// Encrypts an attachment in place, given the key material.

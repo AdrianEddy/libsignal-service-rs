@@ -1,5 +1,6 @@
 use std::{collections::HashSet, time::Duration};
 
+use bytes::Bytes;
 use libsignal_core::{curve::CurveError, InvalidDeviceId};
 use libsignal_protocol::{
     process_prekey_bundle, Aci, DeviceId, IdentityKey, IdentityKeyPair, Pni,
@@ -13,6 +14,11 @@ use uuid::Uuid;
 use zkgroup::GROUP_IDENTIFIER_LEN;
 
 use crate::{
+    attachment_cipher::ciphertext_len,
+    attachment_stream::{
+        upload_stream, PlaintextLengthMismatch, UploadSession,
+        UploadStreamError, WithIncrementalMac,
+    },
     cipher::{get_preferred_protocol_address, ServiceCipher},
     content::ContentBody,
     proto::{
@@ -105,9 +111,9 @@ pub struct MessageSender<S> {
 pub enum AttachmentUploadError {
     #[error("{0}")]
     ServiceError(#[from] ServiceError),
-
-    #[error("Could not read attachment contents")]
-    IoError(#[from] std::io::Error),
+    /// The plaintext uploaded isn't as long as its encryptor was made for.
+    #[error(transparent)]
+    PlaintextLength(PlaintextLengthMismatch),
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -300,81 +306,56 @@ where
         }
     }
 
-    /// Encrypts and uploads an attachment
-    ///
-    /// Contents are accepted as an owned, plain text Vec, because encryption happens in-place.
+    /// Encrypts and uploads an attachment held in memory, as
+    /// [`upload_stream`] does, in 64 KiB pieces of it, its waits between
+    /// resumes on the cipher's clock.
     #[tracing::instrument(skip_all, fields(size = contents.len()))]
     pub async fn upload_attachment<R: Rng + CryptoRng>(
         &mut self,
         spec: AttachmentSpec,
-        mut contents: Vec<u8>,
+        contents: Vec<u8>,
         csprng: &mut R,
     ) -> Result<AttachmentPointer, AttachmentUploadError> {
         let len = contents.len();
-        // Encrypt
-        let (key, iv) = {
-            let mut key = [0u8; 64];
-            let mut iv = [0u8; 16];
-            csprng.fill_bytes(&mut key);
-            csprng.fill_bytes(&mut iv);
-            (key, iv)
-        };
+        let mut key = [0u8; 64];
+        let mut iv = [0u8; 16];
+        csprng.fill_bytes(&mut key);
+        csprng.fill_bytes(&mut iv);
 
-        // Padded length uses an exponential bracketting thingy.
-        // If you want to see how it looks:
-        // https://www.wolframalpha.com/input/?i=plot+floor%281.05%5Eceil%28log_1.05%28x%29%29%29+for+x+from+0+to+5000000
-        let padded_len: usize = {
-            // Java:
-            // return (int) Math.max(541, Math.floor(Math.pow(1.05, Math.ceil(Math.log(size) / Math.log(1.05)))))
-            std::cmp::max(
-                541,
-                1.05f64.powf((len as f64).log(1.05).ceil()).floor() as usize,
-            )
-        };
-        if padded_len < len {
-            error!(
-                "Padded len {} < len {}. Continuing with a privacy risk.",
-                padded_len, len
-            );
-        } else {
-            contents.resize(padded_len, 0);
-        }
-
-        tracing::trace_span!("encrypting attachment").in_scope(|| {
-            crate::attachment_cipher::encrypt_in_place(iv, key, &mut contents)
-        });
-
-        // Request upload attributes
-        // TODO: we can actually store the upload spec to be able to resume the upload later
-        // if it fails or stalls (= we should at least split the API calls so clients can decide what to do)
-        let attachment_upload_form = self
-            .service
-            .get_attachment_v4_upload_attributes()
+        let form = self
+            .identified_ws
+            .get_upload_form(ciphertext_len(len as u64))
             .instrument(tracing::trace_span!("requesting upload attributes"))
             .await?;
-
-        let resumable_upload_url = self
-            .service
-            .get_attachment_resumable_upload_url(&attachment_upload_form)
-            .await?;
-
-        let attachment_digest = self
-            .service
-            .upload_attachment_v4(
-                attachment_upload_form.cdn,
-                &resumable_upload_url,
-                contents.len() as u64,
-                attachment_upload_form.headers,
-                &mut std::io::Cursor::new(&contents),
-            )
-            .await?;
+        let mut session = UploadSession::new(
+            form,
+            &key,
+            iv,
+            len as u64,
+            WithIncrementalMac::No,
+        )?;
+        let attachment_digest = upload_stream(
+            &self.service,
+            &*self.cipher.clock,
+            &mut session,
+            &mut Bytes::from(contents),
+            |_| {},
+        )
+        .await
+        .map_err(|error| match error {
+            UploadStreamError::Source(never) => match never {},
+            UploadStreamError::PlaintextLength(error) => {
+                AttachmentUploadError::PlaintextLength(error)
+            },
+            UploadStreamError::Service(error) => error.into(),
+        })?;
 
         Ok(AttachmentPointer {
             content_type: Some(spec.content_type),
             key: Some(key.to_vec()),
             size: Some(len as u32),
             // thumbnail: Option<Vec<u8>>,
-            digest: Some(attachment_digest.digest),
+            digest: Some(attachment_digest.digest.to_vec()),
             file_name: spec.file_name,
             flags: Some(
                 if spec.voice_note == Some(true) {
@@ -392,9 +373,9 @@ where
             caption: spec.caption,
             blur_hash: spec.blur_hash,
             upload_timestamp: Some(epoch_millis(&*self.cipher.clock)),
-            cdn_number: Some(attachment_upload_form.cdn),
+            cdn_number: Some(session.cdn()),
             attachment_identifier: Some(AttachmentIdentifier::CdnKey(
-                attachment_upload_form.key,
+                session.cdn_key().to_owned(),
             )),
             ..Default::default()
         })
