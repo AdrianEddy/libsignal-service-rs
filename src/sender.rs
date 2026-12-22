@@ -28,7 +28,8 @@ use crate::{
         sync_message::{
             self, message_request_response, MessageRequestResponse,
         },
-        AttachmentPointer, PniSignatureMessage, SyncMessage,
+        AddressableMessage, AttachmentPointer, ConversationIdentifier,
+        PniSignatureMessage, SyncMessage,
     },
     push_service::*,
     service_address::ServiceIdExt,
@@ -272,6 +273,182 @@ pub fn pni_signature<R: Rng + CryptoRng>(
         pni: Some(local_pni.service_id_binary()),
         signature: Some(signature.into()),
     })
+}
+
+/// The read sync: which messages we read, each by its sender and the
+/// timestamp it was sent at, for our other devices to mark read.
+///
+/// Like the other sync builders here, it needs no [`MessageSender`]: the
+/// padding comes from `csprng`. They name ACIs, service ids and groups by
+/// their binary form alone, as Signal-Android does.
+pub fn read_sync<R: Rng + CryptoRng>(
+    read: impl IntoIterator<Item = (Aci, u64)>,
+    csprng: &mut R,
+) -> SyncMessage {
+    SyncMessage {
+        read: read
+            .into_iter()
+            .map(|(sender, timestamp)| sync_message::Read {
+                timestamp: Some(timestamp),
+                sender_aci_binary: Some(sender.service_id_binary()),
+                ..Default::default()
+            })
+            .collect(),
+        ..SyncMessage::with_padding(csprng)
+    }
+}
+
+/// The viewed sync: which voice notes, videos and stories we viewed, as
+/// [`read_sync`] names them.
+pub fn viewed_sync<R: Rng + CryptoRng>(
+    viewed: impl IntoIterator<Item = (Aci, u64)>,
+    csprng: &mut R,
+) -> SyncMessage {
+    SyncMessage {
+        viewed: viewed
+            .into_iter()
+            .map(|(sender, timestamp)| sync_message::Viewed {
+                timestamp: Some(timestamp),
+                sender_aci_binary: Some(sender.service_id_binary()),
+                ..Default::default()
+            })
+            .collect(),
+        ..SyncMessage::with_padding(csprng)
+    }
+}
+
+/// The sync of a view-once message we opened, which our other devices then
+/// delete.
+pub fn view_once_open_sync<R: Rng + CryptoRng>(
+    sender: Aci,
+    timestamp: u64,
+    csprng: &mut R,
+) -> SyncMessage {
+    SyncMessage {
+        content: Some(sync_message::Content::ViewOnceOpen(
+            sync_message::ViewOnceOpen {
+                timestamp: Some(timestamp),
+                sender_aci_binary: Some(sender.service_id_binary()),
+                ..Default::default()
+            },
+        )),
+        ..SyncMessage::with_padding(csprng)
+    }
+}
+
+/// The delete-for-me sync of `messages` in `conversation`.
+///
+/// Both official clients put at most 500 messages in one sync and send more
+/// as several syncs: a sync must fit the server's 96 KiB message limit.
+pub fn delete_messages_sync<R: Rng + CryptoRng>(
+    conversation: ConversationIdentifier,
+    messages: impl IntoIterator<Item = AddressableMessage>,
+    csprng: &mut R,
+) -> SyncMessage {
+    delete_for_me_sync(
+        sync_message::DeleteForMe {
+            message_deletes: vec![
+                sync_message::delete_for_me::MessageDeletes {
+                    conversation: Some(conversation),
+                    messages: messages.into_iter().collect(),
+                },
+            ],
+            ..Default::default()
+        },
+        csprng,
+    )
+}
+
+/// The delete-for-me sync of `conversation`'s messages.
+///
+/// `most_recent` and `most_recent_non_expiring` are the conversation's few
+/// newest messages (both official clients send their 5 newest by arrival),
+/// never its whole history. Our other devices delete the messages up to the
+/// newest of `most_recent` they hold, or, holding none, the newest of
+/// `most_recent_non_expiring`, which their timers can't have deleted. With
+/// `is_full_delete` they then delete the conversation too, once nothing
+/// addressable is left in it; without it they only clear it, as
+/// Signal-Android's trims do.
+///
+/// With no `most_recent`, our devices would find nothing to delete up to, so
+/// the sync is a `LocalOnlyConversationDelete` instead, whatever
+/// `is_full_delete` says, as both official clients send it: our other
+/// devices delete the conversation if it holds only messages that can't be
+/// addressed, such as safety-number changes.
+pub fn delete_conversation_sync<R: Rng + CryptoRng>(
+    conversation: ConversationIdentifier,
+    most_recent: impl IntoIterator<Item = AddressableMessage>,
+    most_recent_non_expiring: impl IntoIterator<Item = AddressableMessage>,
+    is_full_delete: bool,
+    csprng: &mut R,
+) -> SyncMessage {
+    use sync_message::delete_for_me::{
+        ConversationDelete, LocalOnlyConversationDelete,
+    };
+    let most_recent_messages: Vec<_> = most_recent.into_iter().collect();
+    let delete_for_me = if most_recent_messages.is_empty() {
+        sync_message::DeleteForMe {
+            local_only_conversation_deletes: vec![
+                LocalOnlyConversationDelete {
+                    conversation: Some(conversation),
+                },
+            ],
+            ..Default::default()
+        }
+    } else {
+        sync_message::DeleteForMe {
+            conversation_deletes: vec![ConversationDelete {
+                conversation: Some(conversation),
+                most_recent_messages,
+                is_full_delete: Some(is_full_delete),
+                most_recent_non_expiring_messages: most_recent_non_expiring
+                    .into_iter()
+                    .collect(),
+            }],
+            ..Default::default()
+        }
+    };
+    delete_for_me_sync(delete_for_me, csprng)
+}
+
+fn delete_for_me_sync<R: Rng + CryptoRng>(
+    delete_for_me: sync_message::DeleteForMe,
+    csprng: &mut R,
+) -> SyncMessage {
+    SyncMessage {
+        content: Some(sync_message::Content::DeleteForMe(delete_for_me)),
+        ..SyncMessage::with_padding(csprng)
+    }
+}
+
+/// A request to our primary device to send us our keys, contacts, blocked
+/// list or configuration. Only a linked device sends one.
+pub fn sync_request<R: Rng + CryptoRng>(
+    request_type: sync_message::request::Type,
+    csprng: &mut R,
+) -> SyncMessage {
+    SyncMessage {
+        content: Some(sync_message::Content::Request(sync_message::Request {
+            r#type: Some(request_type.into()),
+        })),
+        ..SyncMessage::with_padding(csprng)
+    }
+}
+
+/// Asks our other devices to fetch the latest of something, such as the
+/// storage manifest after we wrote to it.
+pub fn fetch_latest_sync<R: Rng + CryptoRng>(
+    fetch_type: sync_message::fetch_latest::Type,
+    csprng: &mut R,
+) -> SyncMessage {
+    SyncMessage {
+        content: Some(sync_message::Content::FetchLatest(
+            sync_message::FetchLatest {
+                r#type: Some(fetch_type.into()),
+            },
+        )),
+        ..SyncMessage::with_padding(csprng)
+    }
 }
 
 impl<S> MessageSender<S>
@@ -974,14 +1151,7 @@ where
             return Err(MessageSenderError::SendSyncMessageError(request_type));
         }
 
-        let msg = SyncMessage {
-            content: Some(crate::proto::sync_message::Content::Request(
-                sync_message::Request {
-                    r#type: Some(request_type.into()),
-                },
-            )),
-            ..SyncMessage::with_padding(&mut rng())
-        };
+        let msg = sync_request(request_type, &mut rng());
         self.send_sync_message(msg).await?;
 
         Ok(())

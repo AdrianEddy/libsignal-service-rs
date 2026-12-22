@@ -7,13 +7,18 @@ use prost::Message;
 use std::{fmt, sync::Arc};
 use uuid::Uuid;
 
+use crate::{
+    proto::{addressable_message, conversation_identifier},
+    sender::GroupV2Id,
+};
 pub use crate::{
     proto::{
         attachment_pointer::Flags as AttachmentPointerFlags,
         data_message::Flags as DataMessageFlags, data_message::Reaction,
-        sync_message, AttachmentPointer, CallMessage, DataMessage,
-        DecryptionErrorMessage, EditMessage, GroupContextV2, NullMessage,
-        ReceiptMessage, StoryMessage, SyncMessage, TypingMessage,
+        sync_message, AddressableMessage, AttachmentPointer, CallMessage,
+        ConversationIdentifier, DataMessage, DecryptionErrorMessage,
+        EditMessage, GroupContextV2, NullMessage, ReceiptMessage, StoryMessage,
+        SyncMessage, TypingMessage,
     },
     push_service::ServiceError,
     ServiceIdExt,
@@ -209,6 +214,43 @@ impl NullMessage {
         rng.fill(padding.as_mut_slice());
         NullMessage {
             padding: Some(padding),
+        }
+    }
+}
+
+impl AddressableMessage {
+    /// The message `author` sent at `sent_timestamp`, the author by its
+    /// binary service id, as the official clients name it.
+    pub fn new(author: ServiceId, sent_timestamp: u64) -> Self {
+        Self {
+            author: Some(addressable_message::Author::AuthorServiceIdBinary(
+                author.service_id_binary(),
+            )),
+            sent_timestamp: Some(sent_timestamp),
+        }
+    }
+}
+
+impl ConversationIdentifier {
+    /// A 1:1 conversation, by the peer's binary service id.
+    pub fn from_service_id(peer: ServiceId) -> Self {
+        Self {
+            identifier: Some(
+                conversation_identifier::Identifier::ThreadServiceIdBinary(
+                    peer.service_id_binary(),
+                ),
+            ),
+        }
+    }
+
+    /// A group's conversation, by its group id.
+    pub fn from_group_id(group_id: &GroupV2Id) -> Self {
+        Self {
+            identifier: Some(
+                conversation_identifier::Identifier::ThreadGroupId(
+                    group_id.to_vec(),
+                ),
+            ),
         }
     }
 }
