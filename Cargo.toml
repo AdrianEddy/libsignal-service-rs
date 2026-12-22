@@ -10,14 +10,14 @@ license = "AGPL-3.0-only"
 readme = "README.md"
 
 [dependencies]
-libsignal-protocol = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92" }
-libsignal-core = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92" }
-libsignal-account-keys = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92" }
-libsignal-net = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92", optional = true }
-libsignal-net-infra = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92", optional = true }
-signal-crypto = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92" }
-zkgroup = { version = "0.9", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92" }
-usernames = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "904c8dc8216073b078a5f2f5090e3da8382e6a92" }
+libsignal-protocol = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41" }
+libsignal-core = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41" }
+libsignal-account-keys = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41" }
+libsignal-net = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41", optional = true }
+libsignal-net-infra = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41", optional = true }
+signal-crypto = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41" }
+zkgroup = { version = "0.9", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41" }
+usernames = { version = "0.1", git = "https://github.com/AdrianEddy/libsignal", rev = "685d6d05c7b288ef4bc1127b574f1363d6973f41" }
 
 aes = "0.9"
 aes-gcm = "0.11"
