@@ -5,21 +5,21 @@
 use http::Method;
 use libsignal_core::ServiceId;
 use libsignal_net::auth::Auth;
-use libsignal_net::cdsi::{CdsiConnection, LookupResponseEntry};
+use libsignal_net::cdsi::CdsiConnection;
 use libsignal_net::connect_state::{
-    ConnectState, ConnectionResources, SUGGESTED_CONNECT_CONFIG,
+    ConnectState, ConnectionResources, WebSocketTransportConnectorFactory,
+    SUGGESTED_CONNECT_CONFIG,
 };
 use libsignal_net_infra::dns::DnsResolver;
 use libsignal_net_infra::utils::no_network_change_events;
 use serde::Deserialize;
-use tracing::warn;
 
 use crate::content::ServiceError;
 use crate::push_service::response::SignalServiceResponse;
 use crate::utils::TryIntoE164;
 use crate::websocket::{Identified, SignalWebSocket};
 
-pub use libsignal_net::cdsi::LookupRequest;
+pub use libsignal_net::cdsi::{LookupRequest, LookupResponseEntry};
 
 /// CDSI authentication credentials
 #[derive(Debug, Deserialize)]
@@ -53,19 +53,27 @@ impl SignalWebSocket<Identified> {
     /// Uses Contact Discovery Service (CDSI) via libsignal-net. The phone numbers
     /// are looked up inside an SGX enclave for privacy.
     ///
+    /// The connection is the caller's: `transport` makes each route's TCP
+    /// and TLS connection, and `dns_resolver` resolves the host names, so
+    /// CDSI goes the way of the caller's other traffic. libsignal-net runs
+    /// the WebSocket and the attested channel over them.
+    ///
     /// # Arguments
-    /// * `env` - The CDSI environment, such as `SignalServers::Production.into()`
+    /// * `env` - The CDSI environment, such as `libsignal_net::env::PROD`
     /// * `lookup_request` - The CDSI lookup request containing phone numbers and other parameters
+    /// * `transport` - Makes the TCP and TLS connections
+    /// * `dns_resolver` - Resolves CDSI's host names
     ///
     /// # Returns
-    /// * `Ok(Vec<Option<ServiceId>>)` - Vector of resolved ServiceIds (None if not found)
+    /// * `Ok(Vec<LookupResponseEntry>)` - Each number's ACI and PNI, as far as CDSI gave them
     /// * `Err(ServiceError)` - Network or protocol error
     pub async fn discover_contacts(
         &mut self,
         env: &libsignal_net::env::Env<'_>,
         lookup_request: LookupRequest,
-    ) -> Result<Vec<(libsignal_core::E164, Option<ServiceId>)>, ServiceError>
-    {
+        transport: impl WebSocketTransportConnectorFactory,
+        dns_resolver: &DnsResolver,
+    ) -> Result<Vec<LookupResponseEntry>, ServiceError> {
         // 1. Get CDSI auth credentials from chat server
         let cdsi_auth_response = self.get_cdsi_auth().await?;
 
@@ -75,20 +83,15 @@ impl SignalWebSocket<Identified> {
         };
 
         // 2. Set up connection infrastructure
-        let connect_state = ConnectState::new(SUGGESTED_CONNECT_CONFIG);
-        let network_change_event = no_network_change_events();
-        let static_map = std::collections::HashMap::from([env
-            .cdsi
-            .domain_config
-            .static_fallback(libsignal_net::env::StaticIpOrder::HARDCODED)]);
-        let dns_resolver = DnsResolver::new_with_static_fallback(
-            static_map,
-            &network_change_event,
+        let connect_state = ConnectState::new_with_transport_connector(
+            SUGGESTED_CONNECT_CONFIG,
+            transport,
         );
+        let network_change_event = no_network_change_events();
 
         let connection_resources = ConnectionResources {
             connect_state: &connect_state,
-            dns_resolver: &dns_resolver,
+            dns_resolver,
             network_change_event: &network_change_event,
             confirmation_header_name: None,
         };
@@ -113,15 +116,7 @@ impl SignalWebSocket<Identified> {
             cdsi_connection.send_request(lookup_request).await?;
         let response = collector.collect().await?;
 
-        Ok(response.records.into_iter().map(|LookupResponseEntry { e164, aci, pni }| match (pni, aci) {
-            (None, None) => (e164, None),
-            (None, Some(aci)) => (e164, Some(aci.into())),
-            (Some(pni), None) => (e164, Some(pni.into())),
-            (Some(_), Some(aci)) => {
-                warn!("got both ACI and PNI for a phone number, this is unexpected, using ACI!");
-                (e164, Some(aci.into()))
-            },
-        }).collect())
+        Ok(response.records)
     }
 
     /// Resolve a single phone number (E.164 format, e.g., "+15551234567") to a ServiceId.
@@ -131,14 +126,17 @@ impl SignalWebSocket<Identified> {
     /// # Arguments
     /// * `env` - The CDSI environment, as for [`Self::discover_contacts`]
     /// * `phone_number` - Phone number in E.164 format (e.g., "+15551234567")
+    /// * `transport`, `dns_resolver` - As for [`Self::discover_contacts`]
     ///
     /// # Returns
-    /// * `Ok(Option<ServiceId>)` - The resolved ServiceId (None if not found)
+    /// * `Ok(Option<ServiceId>)` - The account's ACI, else its PNI (None if not found)
     /// * `Err(ServiceError)` - Network or protocol error
     pub async fn discover_contact_by_phone_number(
         &mut self,
         env: &libsignal_net::env::Env<'_>,
         phone_number: impl TryIntoE164,
+        transport: impl WebSocketTransportConnectorFactory,
+        dns_resolver: &DnsResolver,
     ) -> Result<Option<ServiceId>, ServiceError> {
         let lookup_request = LookupRequest {
             new_e164s: vec![phone_number
@@ -147,10 +145,14 @@ impl SignalWebSocket<Identified> {
             ..Default::default()
         };
 
-        let results = self.discover_contacts(env, lookup_request).await?;
-        Ok(results
-            .into_iter()
-            .next()
-            .and_then(|(_, service_id)| service_id))
+        let results = self
+            .discover_contacts(env, lookup_request, transport, dns_resolver)
+            .await?;
+        Ok(results.into_iter().next().and_then(|entry| {
+            entry
+                .aci
+                .map(ServiceId::from)
+                .or(entry.pni.map(ServiceId::from))
+        }))
     }
 }

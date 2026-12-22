@@ -57,8 +57,9 @@ prost-build = "0.14"
 [dev-dependencies]
 regex = "1"
 anyhow = "1.0"
-# 1.51 for LocalRuntime, which the socket task's tests run on.
-tokio = { version = "1.51", features = ["macros", "rt"] }
+# 1.51 for LocalRuntime, which the socket task's tests run on; io-util for the
+# in-memory streams of the CDSI test's transport.
+tokio = { version = "1.51", features = ["io-util", "macros", "rt"] }
 
 [features]
 default = ["cdsi"]
