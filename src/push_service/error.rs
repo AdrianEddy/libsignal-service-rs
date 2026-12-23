@@ -11,7 +11,7 @@ use zkgroup::{ZkGroupDeserializationFailure, ZkGroupVerificationFailure};
 
 use crate::{
     cipher::SealedSenderDecryptionError,
-    groups_v2::GroupDecodingError,
+    groups_v2::{GroupDecodingError, GroupRefusal},
     transport::TransportError,
     utils::deserialize_service_id,
     websocket::registration::{
@@ -132,15 +132,23 @@ pub enum ServiceError {
     StaleDevices(StaleDevices),
 
     #[error(transparent)]
-    CredentialsCacheError(#[from] crate::groups_v2::CredentialsCacheError),
+    GroupRefused(#[from] GroupRefusal),
 
-    #[error("groups v2 (zero-knowledge) error")]
-    GroupsV2Error,
+    /// A refusal, of any status but 429, without the `X-Signal-Timestamp` of
+    /// Signal's servers: what stands in front of the storage service gave it,
+    /// and it says nothing about the request.
+    #[error("HTTP {status} from in front of Signal's storage service")]
+    NotFromSignal { status: StatusCode },
 
-    /// Group credentials for an account without a phone number are received
-    /// with its auth credential salt, which `GroupsManager` doesn't take.
-    #[error("no group credentials for an account without a PNI")]
-    GroupCredentialsWithoutPni,
+    /// The [`GroupCredentials`](crate::groups_v2::GroupCredentials) a request
+    /// was given hold none for today: fetch new ones first.
+    #[error("no group credential for today")]
+    NoGroupCredentialForToday,
+
+    /// The server names no PNI for the account, whose auth credential salt
+    /// `GroupsManager` wasn't given.
+    #[error("no auth credential salt for an account without a PNI")]
+    NoAuthCredentialSalt,
 
     #[error(transparent)]
     GroupsV2DecryptionError(#[from] GroupDecodingError),

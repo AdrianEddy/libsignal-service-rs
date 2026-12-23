@@ -232,23 +232,6 @@ impl PushService {
         );
         Ok((ws, task.instrument(span)))
     }
-
-    pub(crate) async fn get_group(
-        &mut self,
-        credentials: HttpAuth,
-    ) -> Result<crate::proto::Group, ServiceError> {
-        self.request(
-            Method::GET,
-            Endpoint::storage("/v1/groups/"),
-            HttpAuthOverride::Identified(credentials),
-        )?
-        .send()
-        .await?
-        .service_error_for_status()
-        .await?
-        .protobuf()
-        .await
-    }
 }
 
 /// A request to a Signal service, sent through the [`Transport`].

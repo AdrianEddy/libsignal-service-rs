@@ -1,11 +1,13 @@
 //! What the tests share: an in-memory [`Transport`] whose sockets a test
 //! scripts from the server's end, a clock the test moves by hand, (in
-//! [`store`]) a protocol store whose clones share one state, and (in
-//! [`wire`]) the protobuf wire format read without prost.
+//! [`store`]) a protocol store whose clones share one state, (in [`wire`])
+//! the protobuf wire format read without prost, and (in [`groups`]) a groups
+//! server.
 
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
 
+pub mod groups;
 pub mod store;
 pub mod wire;
 

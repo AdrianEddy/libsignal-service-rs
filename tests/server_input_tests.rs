@@ -2,8 +2,8 @@
 //! prekey answer without devices, a WebSocket response without a valid
 //! status, a contacts blob that doesn't download, decrypt or parse, an
 //! attachment shorter than its MAC, a provisioning envelope that can't be
-//! opened, a profile field shorter than its nonce, and a group key or GroupV1
-//! id of the wrong length. The decrypt's checks of an envelope are
+//! opened, a profile field shorter than its nonce, and a GroupV1 id of the
+//! wrong length. The decrypt's checks of an envelope are
 //! `src/cipher/tests.rs`'.
 
 mod common;
@@ -22,16 +22,13 @@ use libsignal_service::{
     attachment_cipher::{
         decrypt_in_place, encrypt_in_place, AttachmentCipherError,
     },
-    groups_v2::{
-        decrypt_group, utils::derive_v2_migration_master_key,
-        GroupDecodingError,
-    },
+    groups_v2::utils::derive_v2_migration_master_key,
     models::{Contact, ParseContactError},
     prelude::{AttachmentIdentifier, ProfileKey, ProtobufMessage as _},
     profile_cipher::{ProfileCipher, ProfileCipherError},
     proto::{
         contact_details::Avatar, sync_message::Contacts, web_socket_message,
-        AttachmentPointer, ContactDetails, Group, WebSocketMessage,
+        AttachmentPointer, ContactDetails, WebSocketMessage,
         WebSocketResponseMessage,
     },
     protocol::{
@@ -473,24 +470,9 @@ fn a_profile_field_shorter_than_its_nonce_is_an_error() {
     }
 }
 
-/// A group master key that isn't 32 bytes is a wrong blob, as
-/// `decrypt_group_context` has it, and a GroupV1 id that isn't 16 bytes an
-/// invalid argument, where both panicked.
+/// A GroupV1 id that isn't 16 bytes is an invalid argument, where it panicked.
 #[test]
-fn a_group_key_or_id_of_the_wrong_length_is_an_error() {
-    for len in [0, 31, 33] {
-        let decrypted = decrypt_group(&vec![0x11; len], Group::default());
-        assert!(
-            matches!(
-                decrypted,
-                Err(ServiceError::GroupsV2DecryptionError(
-                    GroupDecodingError::WrongBlob
-                ))
-            ),
-            "{len}: {:?}",
-            decrypted.err()
-        );
-    }
+fn a_group_v1_id_of_the_wrong_length_is_an_error() {
     assert!(derive_v2_migration_master_key(&[0x22; 16]).is_ok());
     for len in [0, 15, 17, 32] {
         let derived = derive_v2_migration_master_key(&vec![0x22; len]);

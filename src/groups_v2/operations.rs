@@ -1,6 +1,5 @@
 use std::convert::TryInto;
 
-use base64::prelude::*;
 use bytes::Bytes;
 use libsignal_protocol::{Aci, Pni, ServiceId};
 use prost::Message;
@@ -19,19 +18,33 @@ use crate::{
         self, group_attribute_blob, GroupAttributeBlob,
         Member as EncryptedMember,
     },
-    utils::BASE64_RELAXED,
 };
 
 use super::{
     model::{
-        AccessControl, BannedMember, GroupMemberCandidate, Member,
-        PendingMember, PromotedMember, RequestingMember,
+        AccessControl, BannedMember, GroupJoinInfo, GroupMemberCandidate,
+        Member, PendingMember, PromotedMember, RequestingMember,
     },
     Group, GroupChange, GroupChanges,
 };
 
+/// The newest change epoch whose every action this crate reads: a group's
+/// termination.
+pub const MAX_SUPPORTED_CHANGE_EPOCH: u32 = 7;
+
+/// The longest encrypted title, in bytes, that Signal-Desktop sends: a title
+/// of 988 bytes of UTF-8.
+pub const MAX_ENCRYPTED_TITLE_LEN: usize = 1024;
+
 pub struct GroupOperations {
     pub group_secret_params: GroupSecretParams,
+}
+
+/// A title longer than [`MAX_ENCRYPTED_TITLE_LEN`] once encrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("an encrypted group title of {encrypted_len} bytes, of at most {MAX_ENCRYPTED_TITLE_LEN}")]
+pub struct GroupTitleTooLong {
+    pub encrypted_len: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +65,17 @@ pub enum GroupDecodingError {
     NotAci,
     #[error("wrong service ID type: should be PNI")]
     NotPni,
+    /// It may hold actions this crate doesn't know: its epoch is newer, or it
+    /// has fields this crate doesn't know. The group's log has the change, or
+    /// the state it led to.
+    #[error("a group change of epoch {0} that may hold more than this crate reads (epoch {MAX_SUPPORTED_CHANGE_EPOCH})")]
+    UnsupportedChangeEpoch(u32),
+    #[error("the groups server didn't sign the group change")]
+    InvalidChangeSignature,
+    /// The server signed it before it named the group in its changes, or for
+    /// another group.
+    #[error("the signed group change doesn't name this group")]
+    ChangeOfAnotherGroup,
 }
 
 impl From<zkgroup::ZkGroupDeserializationFailure> for GroupDecodingError {
@@ -67,13 +91,10 @@ impl From<zkgroup::ZkGroupVerificationFailure> for GroupDecodingError {
 }
 
 impl GroupOperations {
-    fn encrypt_service_id(
-        &self,
-        service_id: ServiceId,
-    ) -> Result<Vec<u8>, GroupDecodingError> {
-        let ciphertext =
-            self.group_secret_params.encrypt_service_id(service_id);
-        Ok(zkgroup::serialize(&ciphertext))
+    fn encrypt_service_id(&self, service_id: ServiceId) -> Vec<u8> {
+        zkgroup::serialize(
+            &self.group_secret_params.encrypt_service_id(service_id),
+        )
     }
 
     fn decrypt_service_id(
@@ -89,7 +110,7 @@ impl GroupOperations {
         }
     }
 
-    fn encrypt_aci(&self, aci: Aci) -> Result<Vec<u8>, GroupDecodingError> {
+    fn encrypt_aci(&self, aci: Aci) -> Vec<u8> {
         self.encrypt_service_id(aci.into())
     }
 
@@ -135,11 +156,12 @@ impl GroupOperations {
         &self,
         profile_key: ProfileKey,
         aci: Aci,
-    ) -> Result<Vec<u8>, GroupDecodingError> {
-        let ciphertext = self
-            .group_secret_params
-            .encrypt_profile_key(profile_key, aci);
-        Ok(zkgroup::serialize(&ciphertext))
+    ) -> Vec<u8> {
+        zkgroup::serialize(
+            &self
+                .group_secret_params
+                .encrypt_profile_key(profile_key, aci),
+        )
     }
 
     fn decrypt_profile_key(
@@ -153,13 +175,18 @@ impl GroupOperations {
         )?)
     }
 
+    /// The server puts the ids a presentation proves beside it. They are read
+    /// where they are there, since the presentation may be of a version this
+    /// crate doesn't know.
     fn decrypt_profile_key_presentation(
         &self,
         aci: &[u8],
         profile_key: &[u8],
         presentation: &[u8],
     ) -> Result<(Aci, ProfileKey), GroupDecodingError> {
-        if presentation.is_empty() {
+        if presentation.is_empty()
+            || !(aci.is_empty() || profile_key.is_empty())
+        {
             let aci = self.decrypt_aci(aci)?;
             let profile_key = self.decrypt_profile_key(profile_key, aci)?;
             return Ok((aci, profile_key));
@@ -221,21 +248,37 @@ impl GroupOperations {
         })
     }
 
+    /// The id an invitation or a ban names, which nobody proves: `None` for
+    /// one that doesn't decrypt, so that it costs the group nothing but
+    /// itself. It is nobody's: an account's id has one encryption in a group,
+    /// and that decrypts, so it invites nobody and keeps nobody out. Both
+    /// official clients read a group with such an invitation, but neither
+    /// reads one with such a ban.
+    fn decrypt_unproven_id(&self, ciphertext: &[u8]) -> Option<ServiceId> {
+        self.decrypt_service_id(ciphertext)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "leaving out an invitation or a ban")
+            })
+            .ok()
+    }
+
     fn decrypt_pending_member(
         &self,
         member: proto::MemberPendingProfileKey,
-    ) -> Result<PendingMember, GroupDecodingError> {
+    ) -> Result<Option<PendingMember>, GroupDecodingError> {
         let inner_member =
             member.member.ok_or(GroupDecodingError::WrongBlob)?;
-        let service_id = self.decrypt_service_id(&inner_member.user_id)?;
-        let added_by_aci = self.decrypt_aci(&member.added_by_user_id)?;
+        let Some(address) = self.decrypt_unproven_id(&inner_member.user_id)
+        else {
+            return Ok(None);
+        };
 
-        Ok(PendingMember {
-            address: service_id,
+        Ok(Some(PendingMember {
+            address,
             role: inner_member.role.try_into()?,
-            added_by_aci,
+            added_by_aci: self.decrypt_aci(&member.added_by_user_id)?,
             timestamp: member.timestamp,
-        })
+        }))
     }
 
     fn decrypt_requesting_member(
@@ -257,9 +300,9 @@ impl GroupOperations {
     fn decrypt_banned_member(
         &self,
         member: proto::MemberBanned,
-    ) -> Result<BannedMember, GroupDecodingError> {
-        Ok(BannedMember {
-            user_id: self.decrypt_service_id(&member.user_id)?,
+    ) -> Option<BannedMember> {
+        Some(BannedMember {
+            user_id: self.decrypt_unproven_id(&member.user_id)?,
             timestamp: member.timestamp,
         })
     }
@@ -403,31 +446,36 @@ impl GroupOperations {
         )
     }
 
+    /// Trimmed, as both official clients show it.
     fn decrypt_title(&self, ciphertext: &[u8]) -> String {
         use group_attribute_blob::Content;
         match self.decrypt_blob(ciphertext).content {
-            Some(Content::Title(title)) => title,
+            Some(Content::Title(title)) => title.trim().into(),
             _ => "".into(),
         }
     }
 
+    /// Trimmed, as both official clients show it.
     fn decrypt_description_text(&self, ciphertext: &[u8]) -> Option<String> {
         use group_attribute_blob::Content;
         match self.decrypt_blob(ciphertext).content {
             Some(Content::DescriptionText(d)) => {
-                Some(d).filter(|d| !d.is_empty())
+                Some(d.trim().to_owned()).filter(|d| !d.is_empty())
             },
             _ => None,
         }
     }
 
+    /// `None` for off, which is a duration of 0 on the wire, or none at all.
     fn decrypt_disappearing_messages_timer(
         &self,
         ciphertext: &[u8],
     ) -> Option<Timer> {
         use group_attribute_blob::Content;
         match self.decrypt_blob(ciphertext).content {
-            Some(Content::DisappearingMessagesDuration(duration)) => {
+            Some(Content::DisappearingMessagesDuration(duration))
+                if duration != 0 =>
+            {
                 Some(Timer { duration })
             },
             _ => None,
@@ -476,7 +524,7 @@ impl GroupOperations {
 
         let members_pending_profile_key = members_pending_profile_key
             .into_iter()
-            .map(|m| self.decrypt_pending_member(m))
+            .filter_map(|m| self.decrypt_pending_member(m).transpose())
             .collect::<Result<_, _>>()?;
 
         let members_pending_admin_approval = members_pending_admin_approval
@@ -486,8 +534,8 @@ impl GroupOperations {
 
         let members_banned = members_banned
             .into_iter()
-            .map(|m| self.decrypt_banned_member(m))
-            .collect::<Result<_, _>>()?;
+            .filter_map(|m| self.decrypt_banned_member(m))
+            .collect();
 
         let access_control =
             access_control.map(TryInto::try_into).transpose()?;
@@ -509,19 +557,93 @@ impl GroupOperations {
         })
     }
 
+    pub(super) fn decrypt_join_info(
+        &self,
+        info: proto::GroupJoinInfo,
+    ) -> Result<GroupJoinInfo, GroupDecodingError> {
+        // Destructuring to catch any future changes
+        let proto::GroupJoinInfo {
+            public_key: _,
+            title,
+            description,
+            avatar,
+            member_count,
+            add_from_invite_link,
+            version,
+            pending_admin_approval,
+        } = info;
+        Ok(GroupJoinInfo {
+            title: self.decrypt_title(&title),
+            description_text: self.decrypt_description_text(&description),
+            avatar,
+            member_count,
+            add_from_invite_link: add_from_invite_link.try_into()?,
+            version,
+            pending_admin_approval,
+        })
+    }
+
+    /// Decrypts a change that anyone may have made up, such as the one a
+    /// member's message brings: only one the groups server signed, for this
+    /// group, passes, and with nothing in it this crate doesn't know.
     pub fn decrypt_group_change(
         &self,
-        group_change: proto::GroupChange,
+        group_change: &proto::GroupChange,
+        server_public_params: &ServerPublicParams,
     ) -> Result<GroupChanges, GroupDecodingError> {
         // Destructuring to catch any future changes
         let proto::GroupChange {
             actions,
-            server_signature: _,
+            server_signature,
             change_epoch,
         } = group_change;
+        supported(*change_epoch)?;
+        let signature = server_signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| GroupDecodingError::InvalidChangeSignature)?;
+        server_public_params
+            .verify_signature(actions, signature)
+            .map_err(|_| GroupDecodingError::InvalidChangeSignature)?;
+        let decoded = proto::group_change::Actions::decode(actions.as_slice())?;
+        if decoded.group_id != self.group_secret_params.get_group_identifier() {
+            return Err(GroupDecodingError::ChangeOfAnotherGroup);
+        }
+        // The epoch isn't signed: whoever passes a newer change on can lower
+        // it. Decoding drops the fields this crate doesn't know, and the
+        // length shows it, since the server encodes the others in as many
+        // bytes as this crate does.
+        if decoded.encoded_len() != actions.len() {
+            return Err(GroupDecodingError::UnsupportedChangeEpoch(
+                *change_epoch,
+            ));
+        }
+        self.decrypt_actions(decoded, *change_epoch)
+    }
 
+    /// Decrypts a change the groups server itself answered with: neither its
+    /// signature nor the group it names is checked, since a group's first
+    /// version has no signature, and older ones name no group. Only this
+    /// crate's requests may call it.
+    pub(super) fn decrypt_trusted_group_change(
+        &self,
+        group_change: &proto::GroupChange,
+    ) -> Result<GroupChanges, GroupDecodingError> {
+        supported(group_change.change_epoch)?;
+        self.decrypt_actions(
+            Message::decode(group_change.actions.as_slice())?,
+            group_change.change_epoch,
+        )
+    }
+
+    fn decrypt_actions(
+        &self,
+        actions: proto::group_change::Actions,
+        change_epoch: u32,
+    ) -> Result<GroupChanges, GroupDecodingError> {
+        // Destructuring to catch any future changes
         let proto::group_change::Actions {
-            group_id,
+            group_id: _,
             source_user_id,
             version,
             add_members,
@@ -549,17 +671,24 @@ impl GroupOperations {
             modify_member_labels,
             modify_member_label_access,
             terminate_group,
-        } = Message::decode(Bytes::from(actions))?;
+        } = actions;
 
-        let source_user_id = self.decrypt_aci(&source_user_id)?;
+        let editor = if source_user_id.is_empty() {
+            None
+        } else {
+            Some(self.decrypt_service_id(&source_user_id)?)
+        };
 
-        let new_members =
-            add_members
-                .into_iter()
-                .filter_map(|m| m.added)
-                .map(|added| {
-                    Ok(GroupChange::NewMember(self.decrypt_member(added)?))
-                });
+        let new_members = add_members.into_iter().map(|m| {
+            let added = m.added.ok_or(GroupDecodingError::WrongBlob)?;
+            Ok(GroupChange::NewMember {
+                member: Member {
+                    joined_at_version: version,
+                    ..self.decrypt_member(added)?
+                },
+                joined_from_invite_link: m.join_from_invite_link,
+            })
+        });
 
         let delete_members = delete_members.into_iter().map(|c| {
             Ok(GroupChange::DeleteMember(
@@ -587,19 +716,19 @@ impl GroupOperations {
 
         let add_members_pending_profile_key = add_members_pending_profile_key
             .into_iter()
-            .filter_map(|m| m.added)
-            .map(|added| {
-                Ok(GroupChange::NewPendingMember(
-                    self.decrypt_pending_member(added)?,
-                ))
-            });
+            .filter_map(|m| {
+                m.added
+                    .ok_or(GroupDecodingError::WrongBlob)
+                    .and_then(|added| self.decrypt_pending_member(added))
+                    .transpose()
+            })
+            .map(|added| Ok(GroupChange::NewPendingMember(added?)));
 
         let delete_members_pending_profile_key =
-            delete_members_pending_profile_key.into_iter().map(|m| {
-                Ok(GroupChange::DeletePendingMember(
-                    self.decrypt_service_id(&m.deleted_user_id)?,
-                ))
-            });
+            delete_members_pending_profile_key
+                .into_iter()
+                .filter_map(|m| self.decrypt_unproven_id(&m.deleted_user_id))
+                .map(|id| Ok(GroupChange::DeletePendingMember(id)));
 
         let promote_members_pending_profile_key =
             promote_members_pending_profile_key.into_iter().map(|m| {
@@ -609,10 +738,7 @@ impl GroupOperations {
                         &m.profile_key,
                         &m.presentation,
                     )?;
-                Ok(GroupChange::PromotePendingMember {
-                    address: aci.into(),
-                    profile_key,
-                })
+                Ok(GroupChange::PromotePendingMember { aci, profile_key })
             });
 
         let modify_title = modify_title
@@ -649,17 +775,18 @@ impl GroupOperations {
 
         let add_members_banned = add_members_banned
             .into_iter()
-            .filter_map(|m| m.added)
-            .map(|m| {
-                Ok(GroupChange::AddBannedMember(self.decrypt_banned_member(m)?))
-            });
+            .filter_map(|m| {
+                m.added
+                    .ok_or(GroupDecodingError::WrongBlob)
+                    .map(|added| self.decrypt_banned_member(added))
+                    .transpose()
+            })
+            .map(|added| Ok(GroupChange::AddBannedMember(added?)));
 
-        let delete_members_banned =
-            delete_members_banned.into_iter().map(|m| {
-                Ok(GroupChange::DeleteBannedMember(
-                    self.decrypt_service_id(&m.deleted_user_id)?,
-                ))
-            });
+        let delete_members_banned = delete_members_banned
+            .into_iter()
+            .filter_map(|m| self.decrypt_unproven_id(&m.deleted_user_id))
+            .map(|id| Ok(GroupChange::DeleteBannedMember(id)));
 
         let promote_members_pending_pni_aci_profile_key =
             promote_members_pending_pni_aci_profile_key
@@ -680,14 +807,12 @@ impl GroupOperations {
             });
 
         let add_members_pending_admin_approval =
-            add_members_pending_admin_approval
-                .into_iter()
-                .filter_map(|m| m.added)
-                .map(|added| {
-                    Ok(GroupChange::NewRequestingMember(
-                        self.decrypt_requesting_member(added)?,
-                    ))
-                });
+            add_members_pending_admin_approval.into_iter().map(|m| {
+                let added = m.added.ok_or(GroupDecodingError::WrongBlob)?;
+                Ok(GroupChange::NewRequestingMember(
+                    self.decrypt_requesting_member(added)?,
+                ))
+            });
 
         let delete_members_pending_admin_approval =
             delete_members_pending_admin_approval.into_iter().map(|m| {
@@ -706,9 +831,7 @@ impl GroupOperations {
 
         let modify_invite_link_password =
             modify_invite_link_password.into_iter().map(|m| {
-                Ok(GroupChange::InviteLinkPassword(
-                    BASE64_RELAXED.encode(m.invite_link_password),
-                ))
+                Ok(GroupChange::InviteLinkPassword(m.invite_link_password))
             });
 
         let modify_announcements_only = modify_announcements_only
@@ -717,7 +840,7 @@ impl GroupOperations {
 
         let modify_member_labels = modify_member_labels.into_iter().map(|m| {
             Ok(GroupChange::MemberLabel {
-                user_id: self.decrypt_service_id(&m.user_id)?,
+                aci: self.decrypt_aci(&m.user_id)?,
                 label_emoji: self.decrypt_member_label_emoji(&m.label_emoji),
                 label_string: self.decrypt_member_label_text(&m.label_string),
             })
@@ -736,7 +859,7 @@ impl GroupOperations {
             Ok(GroupChange::TerminateGroup)
         });
 
-        let changes: Result<Vec<GroupChange>, GroupDecodingError> = new_members
+        let changes = new_members
             .chain(delete_members)
             .chain(modify_member_roles)
             .chain(modify_member_profile_keys)
@@ -761,15 +884,13 @@ impl GroupOperations {
             .chain(modify_member_labels)
             .chain(modify_member_label_access)
             .chain(terminate_group)
-            .collect();
+            .collect::<Result<Vec<GroupChange>, GroupDecodingError>>()?;
 
         Ok(GroupChanges {
-            group_id: group_id
-                .try_into()
-                .map_err(|_| GroupDecodingError::WrongBlob)?,
-            editor: source_user_id,
+            group_id: self.group_secret_params.get_group_identifier(),
+            editor: editor_of(editor, &changes),
             version,
-            changes: changes?,
+            changes,
             change_epoch,
         })
     }
@@ -799,12 +920,11 @@ impl GroupOperations {
         aci: Aci,
         profile_key: ProfileKey,
         role: super::model::Role,
-    ) -> Result<proto::group_change::actions::AddMemberAction, GroupDecodingError>
-    {
-        Ok(proto::group_change::actions::AddMemberAction {
+    ) -> proto::group_change::actions::AddMemberAction {
+        proto::group_change::actions::AddMemberAction {
             added: Some(proto::Member {
-                user_id: self.encrypt_aci(aci)?,
-                profile_key: self.encrypt_profile_key(profile_key, aci)?,
+                user_id: self.encrypt_aci(aci),
+                profile_key: self.encrypt_profile_key(profile_key, aci),
                 presentation: vec![],
                 role: role.into(),
                 joined_at_version: 0, // Set by server
@@ -813,20 +933,17 @@ impl GroupOperations {
                 label_string: vec![],
             }),
             join_from_invite_link: false,
-        })
+        }
     }
 
     /// Build a DeleteMemberAction for a GroupChange
     pub fn build_remove_member_action(
         &self,
         aci: Aci,
-    ) -> Result<
-        proto::group_change::actions::DeleteMemberAction,
-        GroupDecodingError,
-    > {
-        Ok(proto::group_change::actions::DeleteMemberAction {
-            deleted_user_id: self.encrypt_aci(aci)?,
-        })
+    ) -> proto::group_change::actions::DeleteMemberAction {
+        proto::group_change::actions::DeleteMemberAction {
+            deleted_user_id: self.encrypt_aci(aci),
+        }
     }
 
     /// Build a DeletePendingMemberAction to retract an outstanding invitation.
@@ -839,15 +956,40 @@ impl GroupOperations {
     pub fn build_remove_pending_member_action(
         &self,
         invitee: ServiceId,
+    ) -> proto::group_change::actions::DeleteMemberPendingProfileKeyAction {
+        proto::group_change::actions::DeleteMemberPendingProfileKeyAction {
+            deleted_user_id: self.encrypt_service_id(invitee),
+        }
+    }
+
+    /// Build a DeleteMemberPendingAdminApprovalAction to take back or refuse
+    /// a request to join.
+    pub fn build_remove_requesting_member_action(
+        &self,
+        aci: Aci,
+    ) -> proto::group_change::actions::DeleteMemberPendingAdminApprovalAction
+    {
+        proto::group_change::actions::DeleteMemberPendingAdminApprovalAction {
+            deleted_user_id: self.encrypt_aci(aci),
+        }
+    }
+
+    /// Build a ModifyTitleAction to rename the group.
+    pub fn build_modify_title_action<R: rand::Rng + rand::CryptoRng>(
+        &self,
+        title: &str,
+        rng: &mut R,
     ) -> Result<
-        proto::group_change::actions::DeleteMemberPendingProfileKeyAction,
-        GroupDecodingError,
+        proto::group_change::actions::ModifyTitleAction,
+        GroupTitleTooLong,
     > {
-        Ok(
-            proto::group_change::actions::DeleteMemberPendingProfileKeyAction {
-                deleted_user_id: self.encrypt_service_id(invitee)?,
-            },
-        )
+        let title = self.encrypt_title(title, rng);
+        if title.len() > MAX_ENCRYPTED_TITLE_LEN {
+            return Err(GroupTitleTooLong {
+                encrypted_len: title.len(),
+            });
+        }
+        Ok(proto::group_change::actions::ModifyTitleAction { title })
     }
 
     /// Create a presentation from a credential for adding a member to a group.
@@ -899,7 +1041,7 @@ impl GroupOperations {
         server_public_params: &ServerPublicParams,
         avatar_url: String,
         rng: &mut R,
-    ) -> Result<proto::Group, GroupDecodingError> {
+    ) -> proto::Group {
         let mut members = Vec::new();
         let mut members_pending_profile_key = Vec::new();
 
@@ -936,7 +1078,7 @@ impl GroupOperations {
             } else {
                 // No credential - add as pending invite
                 let user_id_ciphertext =
-                    self.encrypt_service_id(candidate.service_id)?;
+                    self.encrypt_service_id(candidate.service_id);
                 let self_aci = self_credential.aci();
                 members_pending_profile_key.push(
                     proto::MemberPendingProfileKey {
@@ -949,7 +1091,7 @@ impl GroupOperations {
                             label_emoji: vec![],
                             label_string: vec![],
                         }),
-                        added_by_user_id: self.encrypt_aci(self_aci)?,
+                        added_by_user_id: self.encrypt_aci(self_aci),
                         timestamp: 0, // Server sets
                     },
                 );
@@ -973,7 +1115,7 @@ impl GroupOperations {
                 member_label: ac.member_label.into(),
             });
 
-        Ok(proto::Group {
+        proto::Group {
             public_key: zkgroup::serialize(
                 &self.group_secret_params.get_public_params(),
             ),
@@ -990,7 +1132,7 @@ impl GroupOperations {
             announcements_only: false,
             members_banned: vec![],
             terminated: false,
-        })
+        }
     }
 
     /// Build an AddMemberAction with a credential presentation for a GroupChange.
@@ -1046,27 +1188,64 @@ impl GroupOperations {
         invitee: ServiceId,
         added_by_aci: Aci,
         role: super::model::Role,
-    ) -> Result<
-        proto::group_change::actions::AddMemberPendingProfileKeyAction,
-        GroupDecodingError,
-    > {
-        Ok(
-            proto::group_change::actions::AddMemberPendingProfileKeyAction {
-                added: Some(proto::MemberPendingProfileKey {
-                    member: Some(proto::Member {
-                        user_id: self.encrypt_service_id(invitee)?,
-                        profile_key: vec![],
-                        presentation: vec![],
-                        role: role.into(),
-                        joined_at_version: 0,
-                        label_emoji: vec![],
-                        label_string: vec![],
-                    }),
-                    added_by_user_id: self.encrypt_aci(added_by_aci)?,
-                    timestamp: 0, // Server sets
+    ) -> proto::group_change::actions::AddMemberPendingProfileKeyAction {
+        proto::group_change::actions::AddMemberPendingProfileKeyAction {
+            added: Some(proto::MemberPendingProfileKey {
+                member: Some(proto::Member {
+                    user_id: self.encrypt_service_id(invitee),
+                    profile_key: vec![],
+                    presentation: vec![],
+                    role: role.into(),
+                    joined_at_version: 0,
+                    label_emoji: vec![],
+                    label_string: vec![],
                 }),
-            },
-        )
+                added_by_user_id: self.encrypt_aci(added_by_aci),
+                timestamp: 0, // Server sets
+            }),
+        }
+    }
+}
+
+fn supported(change_epoch: u32) -> Result<(), GroupDecodingError> {
+    if change_epoch > MAX_SUPPORTED_CHANGE_EPOCH {
+        return Err(GroupDecodingError::UnsupportedChangeEpoch(change_epoch));
+    }
+    Ok(())
+}
+
+/// Who made `changes`, where the server names `source`. It names the PNI of
+/// some who act as their ACI: one who joins by the invite link, and one who
+/// accepts an invitation of its PNI. A PNI does nothing else but decline its
+/// own invitation. As Signal-Android reads it.
+fn editor_of(
+    source: Option<ServiceId>,
+    changes: &[GroupChange],
+) -> Option<ServiceId> {
+    let accepted = changes.iter().find_map(|change| match change {
+        GroupChange::PromotePendingPniAciMemberProfileKey(member) => {
+            Some(member.aci.into())
+        },
+        _ => None,
+    });
+    if accepted.is_some() || !matches!(source, Some(ServiceId::Pni(_))) {
+        return accepted.or(source);
+    }
+    let mut added = changes.iter().filter_map(|change| match change {
+        GroupChange::NewMember {
+            member,
+            joined_from_invite_link,
+        } => Some((member, joined_from_invite_link)),
+        _ => None,
+    });
+    match (added.next(), added.next()) {
+        (Some((member, true)), None) => Some(member.aci.into()),
+        (Some((_, false)), None) => None,
+        _ => source.filter(|_| {
+            changes.iter().any(|change| {
+                matches!(change, GroupChange::DeletePendingMember(_))
+            })
+        }),
     }
 }
 
@@ -1137,11 +1316,12 @@ mod tests {
         let ops = create_group_operations();
         let mut rng = rand::rng();
 
-        let timer = Timer { duration: 3600 };
-        let encrypted =
-            ops.encrypt_disappearing_messages_timer(Some(&timer), &mut rng);
-        let decrypted = ops.decrypt_disappearing_messages_timer(&encrypted);
-        assert_eq!(decrypted, Some(timer));
+        for timer in [Some(Timer { duration: 3600 }), None] {
+            let encrypted = ops
+                .encrypt_disappearing_messages_timer(timer.as_ref(), &mut rng);
+            let decrypted = ops.decrypt_disappearing_messages_timer(&encrypted);
+            assert_eq!(decrypted, timer);
+        }
     }
 
     #[test]
@@ -1153,8 +1333,7 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000",
         )
         .expect("valid ACI");
-        let encrypted =
-            ops.encrypt_aci(aci).expect("encrypt_aci should succeed");
+        let encrypted = ops.encrypt_aci(aci);
         let decrypted = ops
             .decrypt_aci(&encrypted)
             .expect("decrypt_aci should succeed");
@@ -1170,9 +1349,7 @@ mod tests {
             "550e8400-e29b-41d4-a716-446655440000",
         )
         .expect("valid service ID");
-        let encrypted = ops
-            .encrypt_service_id(service_id)
-            .expect("encrypt_service_id should succeed");
+        let encrypted = ops.encrypt_service_id(service_id);
         let decrypted = ops
             .decrypt_service_id(&encrypted)
             .expect("decrypt_service_id should succeed");
@@ -1188,9 +1365,7 @@ mod tests {
             "PNI:550e8400-e29b-41d4-a716-446655440000",
         )
         .expect("valid service ID");
-        let encrypted = ops
-            .encrypt_service_id(service_id)
-            .expect("encrypt_service_id should succeed");
+        let encrypted = ops.encrypt_service_id(service_id);
         let decrypted = ops
             .decrypt_service_id(&encrypted)
             .expect("decrypt_service_id should succeed");

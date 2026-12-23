@@ -2,7 +2,10 @@ use std::{convert::TryFrom, convert::TryInto};
 
 use libsignal_protocol::{Aci, Pni, ServiceId};
 use serde::{Deserialize, Serialize};
-use zkgroup::profiles::{ExpiringProfileKeyCredential, ProfileKey};
+use zkgroup::{
+    groups::GroupSendEndorsementsResponse,
+    profiles::{ExpiringProfileKeyCredential, ProfileKey},
+};
 
 use crate::sender::GroupV2Id;
 
@@ -37,7 +40,7 @@ pub enum Role {
     Administrator,
 }
 
-#[derive(derive_more::Debug, Clone, Deserialize, Serialize)]
+#[derive(derive_more::Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct Member {
     #[serde(with = "aci_serde")]
     pub aci: Aci,
@@ -47,12 +50,6 @@ pub struct Member {
     pub joined_at_version: u32,
     pub label: Option<String>,
     pub label_emoji: Option<String>,
-}
-
-impl PartialEq for Member {
-    fn eq(&self, other: &Self) -> bool {
-        self.aci == other.aci
-    }
 }
 
 mod aci_serde {
@@ -88,7 +85,7 @@ pub struct PendingMember {
     pub timestamp: u64,
 }
 
-#[derive(derive_more::Debug, Clone)]
+#[derive(derive_more::Debug, Clone, PartialEq)]
 pub struct RequestingMember {
     pub aci: Aci,
     #[debug(ignore)]
@@ -96,36 +93,18 @@ pub struct RequestingMember {
     pub timestamp: u64,
 }
 
-impl PartialEq for RequestingMember {
-    fn eq(&self, other: &Self) -> bool {
-        self.aci == other.aci
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BannedMember {
     pub user_id: ServiceId,
     pub timestamp: u64,
 }
 
-impl PartialEq for BannedMember {
-    fn eq(&self, other: &Self) -> bool {
-        self.user_id == other.user_id
-    }
-}
-
-#[derive(derive_more::Debug, Clone)]
+#[derive(derive_more::Debug, Clone, PartialEq)]
 pub struct PromotedMember {
     pub aci: Aci,
     pub pni: Pni,
     #[debug(ignore)]
     pub profile_key: ProfileKey,
-}
-
-impl PartialEq for PromotedMember {
-    fn eq(&self, other: &Self) -> bool {
-        self.aci == other.aci && self.pni == other.pni
-    }
 }
 
 #[derive(Copy, Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,35 +124,146 @@ pub struct AccessControl {
     pub member_label: AccessRequired,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(derive_more::Debug, Clone, PartialEq)]
 pub struct Group {
     pub title: String,
     pub avatar: String,
+    /// `None` for off.
     pub disappearing_messages_timer: Option<Timer>,
     pub access_control: Option<AccessControl>,
     pub version: u32,
     pub members: Vec<Member>,
+    /// Those invited, but for an invitation whose id doesn't decrypt.
     pub members_pending_profile_key: Vec<PendingMember>,
     pub members_pending_admin_approval: Vec<RequestingMember>,
+    #[debug(ignore)]
     pub invite_link_password: Vec<u8>,
     pub description_text: Option<String>,
     pub announcements_only: bool,
+    /// But for a ban whose id doesn't decrypt, which bans nobody.
     pub members_banned: Vec<BannedMember>,
     pub terminated: bool,
 }
 
+/// What the groups server applied to a group in one version.
 #[derive(Debug, Clone)]
 pub struct GroupChanges {
     pub group_id: GroupV2Id,
-    pub editor: Aci,
+    /// Who made the change: an ACI, or the PNI that declined its invitation.
+    /// `None` where the server names nobody, or a PNI for a change no PNI can
+    /// make.
+    pub editor: Option<ServiceId>,
+    /// The group's version after the change. Everyone it makes a member, from
+    /// an invitation or a request too, joined at it.
     pub version: u32,
+    /// To apply in this order: a member is added before it is removed, given a
+    /// role or banned, as in both official clients. An invitation or a ban
+    /// whose id doesn't decrypt, new or taken back, is left out.
     pub changes: Vec<GroupChange>,
     pub change_epoch: u32,
 }
 
+/// The state of a group ([`GroupsManager::fetch_group`]).
+///
+/// [`GroupsManager::fetch_group`]: super::GroupsManager::fetch_group
+#[derive(Debug, Clone)]
+pub struct GroupResponse {
+    pub group: Group,
+    /// The send endorsements of its members; `None` for an account that isn't
+    /// one of them.
+    pub endorsements: Option<GroupSendEndorsementsResponse>,
+}
+
+/// What a group shows an account that asked to join it
+/// ([`GroupsManager::fetch_join_info`]).
+///
+/// [`GroupsManager::fetch_join_info`]: super::GroupsManager::fetch_join_info
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupJoinInfo {
+    pub title: String,
+    pub description_text: Option<String>,
+    pub avatar: String,
+    pub member_count: u32,
+    pub add_from_invite_link: AccessRequired,
+    pub version: u32,
+    /// The account's own request waits for an admin.
+    pub pending_admin_approval: bool,
+}
+
+/// A change the groups server made for us ([`GroupsManager::patch_group`]).
+///
+/// [`GroupsManager::patch_group`]: super::GroupsManager::patch_group
+#[derive(derive_more::Debug, Clone)]
+pub struct GroupChangeResponse {
+    /// The change as the server signed it. Encoded, it is the `group_change`
+    /// of the [`GroupContextV2`](crate::proto::GroupContextV2) that tells the
+    /// other members, who check the signature. `Debug` leaves it out: an
+    /// invite link's new password is in it unencrypted.
+    #[debug(ignore)]
+    pub signed_change: crate::proto::GroupChange,
+    /// The same, decrypted, to apply here.
+    pub changes: GroupChanges,
+    /// The send endorsements of the members the change leaves; `None` once
+    /// the account isn't one of them.
+    pub endorsements: Option<GroupSendEndorsementsResponse>,
+}
+
+/// The entries of a group's log to ask for with the state they left
+/// ([`GroupsManager::fetch_group_log`]).
+///
+/// [`GroupsManager::fetch_group_log`]: super::GroupsManager::fetch_group_log
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupLogStates {
+    /// The page's first.
+    pub first: bool,
+    /// The log's last.
+    pub last: bool,
+}
+
+/// A page of a group's log ([`GroupsManager::fetch_group_log`]).
+///
+/// [`GroupsManager::fetch_group_log`]: super::GroupsManager::fetch_group_log
+#[derive(Debug, Clone)]
+pub struct GroupLogPage {
+    /// As the server sent them: meant to be one for each version, in their
+    /// order, which nothing here checks. The caller compares each `version`
+    /// with its own as it applies them; past a missing one, only a whole state
+    /// ([`fetch_group`](super::GroupsManager::fetch_group)) is sure to be
+    /// right.
+    pub entries: Vec<GroupLogEntry>,
+    /// The members' send endorsements, on the log's last page.
+    pub endorsements: Option<GroupSendEndorsementsResponse>,
+    /// Where the log goes on; `None` on its last page.
+    pub next: Option<NextGroupLogPage>,
+}
+
+/// One version of a group: the change that led to it, the state it left, or
+/// both; never neither.
+#[derive(Debug, Clone)]
+pub struct GroupLogEntry {
+    pub version: u32,
+    /// `None` also for a change this crate can't read whose state is there, as
+    /// it is for one of a newer epoch than
+    /// [`MAX_SUPPORTED_CHANGE_EPOCH`](super::MAX_SUPPORTED_CHANGE_EPOCH).
+    pub changes: Option<GroupChanges>,
+    pub state: Option<Group>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextGroupLogPage {
+    /// The version the next page starts from.
+    pub from: u32,
+    /// The group's version when the page was made.
+    pub current_version: u32,
+}
+
 #[derive(derive_more::Debug, Clone)]
 pub enum GroupChange {
-    NewMember(Member),
+    NewMember {
+        member: Member,
+        /// It joined by the group's invite link; nobody added it.
+        joined_from_invite_link: bool,
+    },
     DeleteMember(Aci),
     ModifyMemberRole {
         aci: Aci,
@@ -187,12 +277,13 @@ pub enum GroupChange {
     NewPendingMember(PendingMember),
     DeletePendingMember(ServiceId),
     PromotePendingMember {
-        address: ServiceId,
+        aci: Aci,
         #[debug(ignore)]
         profile_key: ProfileKey,
     },
     Title(String),
     Avatar(String),
+    /// `None` for off.
     Timer(Option<Timer>),
     AttributeAccess(AccessRequired),
     MemberAccess(AccessRequired),
@@ -203,14 +294,14 @@ pub enum GroupChange {
         aci: Aci,
         role: Role,
     },
-    InviteLinkPassword(String),
+    InviteLinkPassword(#[debug(ignore)] Vec<u8>),
     Description(Option<String>),
     AnnouncementOnly(bool),
     AddBannedMember(BannedMember),
     DeleteBannedMember(ServiceId),
     PromotePendingPniAciMemberProfileKey(PromotedMember),
     MemberLabel {
-        user_id: ServiceId,
+        aci: Aci,
         label_emoji: Option<String>,
         label_string: Option<String>,
     },
