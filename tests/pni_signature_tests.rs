@@ -46,12 +46,14 @@ fn address(id: impl Into<ServiceId>, at: u8) -> ProtocolAddress {
 /// Alice's first message to Bob from her device `from`, sealed or not, with
 /// her PNI signature beside it, as Bob opens it: he reads its text. When
 /// `known`, he knows her PNI's identity, under her primary device; his store
-/// fails to read the identity of `fails`.
+/// fails to read the identity of `fails`. The signature names the PNI by
+/// `named` instead of lss's own bytes.
 async fn bob_opens(
     from: u8,
     sealed: bool,
     known: bool,
     fails: Option<ProtocolAddress>,
+    named: Option<Vec<u8>>,
 ) -> DecryptedEnvelope {
     let rng = &mut rand::rng();
     let clock = Rc::new(ManualClock::default());
@@ -85,20 +87,18 @@ async fn bob_opens(
         bob_store.fail_identity_of(address);
     }
 
+    let mut signature =
+        pni_signature(&pni_identity, account.identity_key(), alice_pni(), rng)
+            .unwrap();
+    if named.is_some() {
+        signature.pni = named;
+    }
     let content = proto::Content {
         content: Some(proto::content::Content::DataMessage(DataMessage {
             body: Some("hi".into()),
             ..Default::default()
         })),
-        pni_signature_message: Some(
-            pni_signature(
-                &pni_identity,
-                account.identity_key(),
-                alice_pni(),
-                rng,
-            )
-            .unwrap(),
-        ),
+        pni_signature_message: Some(signature),
         ..Default::default()
     };
     let trust_root = KeyPair::generate(rng);
@@ -177,7 +177,7 @@ async fn a_store_failure_under_a_pni_signature_goes_with_the_message() {
         for from in [1, 2] {
             for (known, verified) in [(true, Some(alice_pni())), (false, None)]
             {
-                let opened = bob_opens(from, sealed, known, None).await;
+                let opened = bob_opens(from, sealed, known, None, None).await;
                 assert_eq!(
                     opened.metadata.pni_verified.unwrap(),
                     verified,
@@ -194,7 +194,7 @@ async fn a_store_failure_under_a_pni_signature_goes_with_the_message() {
             (2, address(alice_pni(), 1)),
         ] {
             let opened =
-                bob_opens(from, sealed, true, Some(fails.clone())).await;
+                bob_opens(from, sealed, true, Some(fails.clone()), None).await;
             let error = opened.metadata.pni_verified.unwrap_err();
             match &*error {
                 SignalProtocolError::ApplicationCallbackError(_, source) => {
@@ -207,5 +207,29 @@ async fn a_store_failure_under_a_pni_signature_goes_with_the_message() {
                 other => panic!("{fails}, sealed: {sealed}: {other:?}"),
             }
         }
+    }
+}
+
+/// The PNI is its UUID's 16 bytes, as Signal-Android and Signal-Desktop write
+/// it; the 17-byte service id lss wrote before reads too, and nothing else.
+#[tokio::test]
+async fn a_pni_signature_names_its_pni_by_uuid_or_service_id() {
+    let uuid = Uuid::from(alice_pni()).into_bytes();
+    let tagged = |kind: u8| [&[kind][..], &uuid].concat();
+    assert_eq!(tagged(1), alice_pni().service_id_binary());
+    for (named, verified) in [
+        (uuid.to_vec(), Some(alice_pni())),
+        (tagged(1), Some(alice_pni())),
+        (tagged(0), None),
+        (uuid[..15].to_vec(), None),
+        ([&tagged(1)[..], &[0]].concat(), None),
+        (vec![], None),
+    ] {
+        let opened = bob_opens(1, false, true, None, Some(named.clone())).await;
+        assert_eq!(
+            opened.metadata.pni_verified.unwrap(),
+            verified,
+            "{named:?}"
+        );
     }
 }

@@ -379,7 +379,11 @@ fn pni_signature_free_fn_verifies() {
     let signature =
         pni_signature(&pni_identity, aci_identity.identity_key(), pni, rng)
             .unwrap();
-    assert_eq!(signature.pni.as_deref(), Some(&pni.service_id_binary()[..]));
+    // The UUID's 16 bytes, without a service id's kind: all Desktop reads.
+    assert_eq!(
+        signature.pni.as_deref(),
+        Some(&Uuid::from(pni).into_bytes()[..])
+    );
     let signed = signature.signature();
     assert!(pni_identity
         .identity_key()

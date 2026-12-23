@@ -288,7 +288,13 @@ where
         ) else {
             return Ok(None);
         };
-        let Some(pni) = Pni::parse_from_service_id_binary(pni) else {
+        // Its UUID, as both official clients write it, or the service id this
+        // crate wrote before.
+        let pni = match <[u8; 16]>::try_from(pni) {
+            Ok(uuid) => Some(Pni::from_uuid_bytes(uuid)),
+            Err(_) => Pni::parse_from_service_id_binary(pni),
+        };
+        let Some(pni) = pni else {
             tracing::warn!("ignoring PNI signature: unparseable PNI");
             return Ok(None);
         };
@@ -332,14 +338,12 @@ where
         if verified {
             tracing::info!(
                 aci = %sender_aci.service_id_string(),
-                pni = %pni.service_id_string(),
                 "verified PNI signature"
             );
             Ok(Some(pni))
         } else {
             tracing::warn!(
                 aci = %sender_aci.service_id_string(),
-                pni = %pni.service_id_string(),
                 "invalid PNI signature"
             );
             Ok(None)

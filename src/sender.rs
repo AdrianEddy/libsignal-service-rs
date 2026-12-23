@@ -275,7 +275,8 @@ pub fn pni_signature<R: Rng + CryptoRng>(
     let signature =
         pni_identity.sign_alternate_identity(aci_identity, csprng)?;
     Ok(PniSignatureMessage {
-        pni: Some(local_pni.service_id_binary()),
+        // The UUID alone: Signal-Desktop reads no other form.
+        pni: Some(Uuid::from(local_pni).as_bytes().to_vec()),
         signature: Some(signature.into()),
     })
 }
